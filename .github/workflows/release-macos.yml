@@ -1,13 +1,17 @@
 name: Prebuilt macOS release
 on:
   push:
-    branches: [main]
-    paths: ['.github/workflows/release-macos.yml']
+    tags: ['v0.8.*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.8.0-beta.1)'
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: prebuilt-v0.7.10
+  group: prebuilt-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: true
 jobs:
   build:
@@ -23,32 +27,34 @@ jobs:
     timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: v0.7.10
+          ref: ${{ inputs.tag || github.ref_name }}
       - name: Build tagged source and run Rust tests
         run: ./scripts/build-macos.sh
-      - name: Record Swift test results
+      - name: Run Swift tests and record results
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          set +e
-          xcrun swift test --build-system native --scratch-path "$PWD/.build/kiyobumi-native" --sdk "$(xcrun --sdk macosx --show-sdk-path)" > "Kiyobumi-0.7.10-macos-$ARCH-tests.txt" 2>&1
-          result=$?
-          cat "Kiyobumi-0.7.10-macos-$ARCH-tests.txt"
-          echo "Swift test exit status: $result" >> "Kiyobumi-0.7.10-macos-$ARCH-tests.txt"
-          if [ "$result" -ne 0 ]; then
-            echo "::warning::Swift tests failed; see attached test report. The known detached-editor lifetime assertion is unresolved."
-          fi
+          set -o pipefail
+          report="Kiyobumi-${RELEASE_TAG#v}-macos-$ARCH-tests.txt"
+          xcrun swift test --build-system native --scratch-path "$PWD/.build/kiyobumi-native" --sdk "$(xcrun --sdk macosx --show-sdk-path)" 2>&1 | tee "$report"
+          echo "Swift test exit status: 0" >> "$report"
+      - name: Verify desktop import package
+        run: python3 scripts/test-import.py
       - name: Verify bundle and package
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           app=dist/Kiyobumi.app
+          version="${RELEASE_TAG#v}"
+          expected_short_version="${version%%-*}"
           test "$(uname -m)" = "$ARCH"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.7.10
+          actual_short_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          test "$actual_short_version" = "$expected_short_version"
           codesign --verify --deep --strict --verbose=2 "$app"
           for binary in "$app/Contents/MacOS/Kiyobumi" "$app/Contents/Resources/one-import"; do
             lipo "$binary" -verify_arch "$ARCH"
@@ -58,27 +64,41 @@ jobs:
               exit 1
             fi
           done
-          ditto -c -k --sequesterRsrc --keepParent "$app" "Kiyobumi-0.7.10-macos-$ARCH.zip"
-          shasum -a 256 "Kiyobumi-0.7.10-macos-$ARCH.zip" > "Kiyobumi-0.7.10-macos-$ARCH.zip.sha256"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "Kiyobumi-$version-macos-$ARCH.zip"
+          shasum -a 256 "Kiyobumi-$version-macos-$ARCH.zip" > "Kiyobumi-$version-macos-$ARCH.zip.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: Kiyobumi-0.7.10-macos-${{ matrix.arch }}
-          path: Kiyobumi-0.7.10-macos-*
+          name: Kiyobumi-macos-${{ matrix.arch }}
+          path: Kiyobumi-*-macos-*
           if-no-files-found: error
   publish:
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: Kiyobumi-0.7.10-macos-*
+          pattern: Kiyobumi-macos-*
           merge-multiple: true
           path: packages
-      - name: Attach verified packages to existing release
+      - name: Publish packages to GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v0.7.10 --repo "$GITHUB_REPOSITORY"
-          gh release upload v0.7.10 packages/* --repo "$GITHUB_REPOSITORY" --clobber
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" packages/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            prerelease_flag=""
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              prerelease_flag="--prerelease"
+            fi
+            gh release create "$RELEASE_TAG" packages/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Kiyobumi ${RELEASE_TAG#v}" \
+              --generate-notes \
+              $prerelease_flag
+          fi
