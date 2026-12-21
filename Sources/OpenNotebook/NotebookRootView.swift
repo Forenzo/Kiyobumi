@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 
 @MainActor
@@ -17,13 +18,29 @@ struct NotebookRootView: View {
     @KiyobumiState private var selectedSectionID: UUID?
     @KiyobumiState private var selectedPageID: UUID?
     @KiyobumiState private var query = ""
+    @KiyobumiState private var showingFavoritesOnly = false
     @KiyobumiState private var renamingSection: UUID?
     @KiyobumiState private var sectionName = ""
     @KiyobumiState private var showingRename = false
+    @KiyobumiState private var showingGroupEditor = false
+    @KiyobumiState private var editingGroupID: UUID?
+    @KiyobumiState private var groupNameInput = ""
+    @KiyobumiState private var showingTrash = false
+    @KiyobumiState private var showingBackups = false
+    @KiyobumiState private var transferTarget: TransferRequest?
     @KiyobumiState private var headerError: String?
     @KiyobumiState private var pageColumnWidth: CGFloat = 180
     @KiyobumiState private var cachedHeaders = PageHeaderMetadata()
+    @KiyobumiState private var cachedOrg = NotebookOrganizationMetadata()
+    @KiyobumiState private var cachedTrash = NotebookTrashMetadata()
     @KiyobumiState private var cachedSearchResults: [SearchResult] = []
+
+    private struct TransferRequest: Identifiable {
+        let id = UUID()
+        let pageID: UUID
+        let pageTitle: String
+        let moveMode: Bool
+    }
 
     private var selectedSubtitle: String {
         guard let id = selectedPageID else { return "" }
@@ -36,7 +53,7 @@ struct NotebookRootView: View {
                 .background(sidebarBackground(pages: false))
                 .accentColor(sidebarAccent)
                 .tint(sidebarAccent)
-                .navigationSplitViewColumnWidth(min: 170, ideal: 205, max: 320)
+                .navigationSplitViewColumnWidth(min: 170, ideal: 215, max: 320)
         } content: {
             pageList
                 .background(sidebarBackground(pages: true))
@@ -45,7 +62,7 @@ struct NotebookRootView: View {
                 .background(GeometryReader { geometry in
                     Color.clear.preference(key: PageColumnWidthKey.self, value: geometry.size.width)
                 })
-                .navigationSplitViewColumnWidth(min: 180, ideal: 180, max: 360)
+                .navigationSplitViewColumnWidth(min: 180, ideal: 190, max: 360)
         } detail: { detail }
         .frame(minWidth: 820, minHeight: 520)
         .navigationTitle("")
@@ -80,7 +97,7 @@ struct NotebookRootView: View {
             ImportErrorSheet(problem: problem) { importError = nil }
         }
         .background(InitialNotebookWindowSize().frame(width: 0, height: 0))
-        .alert("Could not update subheader", isPresented: Binding(
+        .alert("Notebook notice", isPresented: Binding(
             get: { headerError != nil }, set: { if !$0 { headerError = nil } }
         )) { Button("OK") { headerError = nil } } message: { Text(headerError ?? "") }
         .sheet(isPresented: $showingReport) {
@@ -114,19 +131,69 @@ struct NotebookRootView: View {
                 }
             }.padding(24).frame(width: 360)
         }
+        .sheet(isPresented: $showingGroupEditor) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(editingGroupID == nil ? "New Section Group" : "Rename Section Group").font(.headline)
+                TextField("Group name", text: $groupNameInput)
+                HStack {
+                    Button("Cancel") { showingGroupEditor = false }; Spacer()
+                    Button(editingGroupID == nil ? "Create" : "Save") {
+                        updateOrganization { org in
+                            if let gid = editingGroupID {
+                                org.renameGroup(gid, to: groupNameInput)
+                            } else {
+                                _ = org.createGroup(name: groupNameInput)
+                            }
+                        }
+                        showingGroupEditor = false
+                    }.disabled(groupNameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).keyboardShortcut(.defaultAction)
+                }
+            }.padding(24).frame(width: 360)
+        }
+        .sheet(isPresented: $showingTrash) {
+            TrashBrowserSheet(
+                trash: cachedTrash,
+                onRestorePage: restoreDeletedPage,
+                onRestoreSection: restoreDeletedSection,
+                onDeletePagePermanently: permanentlyDeletePage,
+                onDeleteSectionPermanently: permanentlyDeleteSection,
+                onEmptyTrash: emptyTrash
+            )
+        }
+        .sheet(isPresented: $showingBackups) {
+            BackupsAndHistorySheet(
+                notebook: notebook,
+                subheaders: cachedHeaders.subheaders,
+                selectedPageID: selectedPageID,
+                onRestorePageVersion: restorePageRevision
+            )
+        }
+        .sheet(item: $transferTarget) { req in
+            TransferPageSheet(
+                pageTitle: req.pageTitle,
+                moveMode: req.moveMode,
+                currentURL: fileURL,
+                entries: NotebookCollection.shared.entries
+            ) { destinationURL in
+                transferPage(req, to: destinationURL)
+            }
+        }
         .onAppear {
             selectInitial()
-            refreshHeaderCache()
+            refreshAncillaryCaches()
         }
         .onReceive(NotificationCenter.default.publisher(for: .kiyobumiOpenPageLink)) { note in
             guard let targetID = note.object as? UUID,
                   let section = notebook.sections.first(where: { $0.pageIDs.contains(targetID) }) else { return }
             query = ""
+            showingFavoritesOnly = false
             selectedSectionID = section.id
             selectedPageID = targetID
         }
         .onChange(of: selectedSectionID) { _ in selectFirstPage() }
-        .onChange(of: ancillary[PageHeaderMetadata.fileName]) { _ in refreshHeaderCache() }
+        .onChange(of: ancillary[PageHeaderMetadata.fileName]) { _ in refreshAncillaryCaches() }
+        .onChange(of: ancillary[NotebookOrganizationMetadata.fileName]) { _ in refreshAncillaryCaches() }
+        .onChange(of: ancillary[NotebookTrashMetadata.fileName]) { _ in refreshAncillaryCaches() }
         .task(id: SearchTrigger(query: query, pageCount: notebook.pages.count, sectionCount: notebook.sections.count, headerCount: cachedHeaders.subheaders.count)) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
@@ -159,8 +226,10 @@ struct NotebookRootView: View {
         }
     }
 
-    private func refreshHeaderCache() {
+    private func refreshAncillaryCaches() {
         cachedHeaders = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+        cachedOrg = (try? NotebookOrganizationMetadata.read(ancillary[NotebookOrganizationMetadata.fileName])) ?? NotebookOrganizationMetadata()
+        cachedTrash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
     }
 
     private struct SearchTrigger: Equatable {
@@ -178,6 +247,11 @@ struct NotebookRootView: View {
             Color(hex: appearance.theme.sidebarHex(dark: colorScheme == .dark, pages: pages))
     }
 
+    private var ungroupedSections: [Section] {
+        let grouped = Set(cachedOrg.sectionGroups.flatMap(\.sectionIDs))
+        return notebook.sections.filter { !grouped.contains($0.id) }
+    }
+
     private var sectionSidebar: some View {
         VStack(spacing: 8) {
             RetroThemeRibbon()
@@ -185,39 +259,164 @@ struct NotebookRootView: View {
             NotebookCollectionList(currentURL: fileURL)
             Divider()
             TextField("Search this notebook", text: $query).textFieldStyle(.roundedBorder).padding(.horizontal, 10)
-            List(selection: $selectedSectionID) {
-                ForEach(notebook.sections) { section in
-                    HStack {
-                        Circle().fill(Color(hex: section.colorHex)).frame(width: 9, height: 9)
-                        Text(section.name).lineLimit(2)
-                    }.listRowBackground(appearance.theme == .classic ? nil : Color.clear)
-                    .tag(section.id).contextMenu {
-                        Button("Rename…") { renameSection(section.id) }
-                        Menu("Section color") {
-                            ForEach(SectionTabColor.palette) { choice in
-                                Button(choice.name) { setSectionColor(section.id, choice.hex) }
-                            }
+            HStack(spacing: 6) {
+                Button {
+                    showingFavoritesOnly.toggle()
+                    if showingFavoritesOnly { query = "" }
+                } label: {
+                    Label("Favorites (\(favoriteSearchResults.count))", systemImage: showingFavoritesOnly ? "star.fill" : "star")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(showingFavoritesOnly ? Color.orange : Color.secondary)
+                Spacer()
+                Button { showingBackups = true } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                }
+                .buttonStyle(.borderless)
+                .help("Backups & Page History")
+                Button { showingTrash = true } label: {
+                    HStack(spacing: 2) {
+                        Image(systemName: cachedTrash.isEmpty ? "trash" : "trash.fill")
+                        if !cachedTrash.isEmpty {
+                            Text("\(cachedTrash.totalCount)").font(.caption2).monospacedDigit()
                         }
-                        Button("Move Up") { moveSection(section.id, -1) }
-                        Button("Move Down") { moveSection(section.id, 1) }
-                        Button("Delete Section") { deleteSection(section.id) }
                     }
-                }.onDelete(perform: deleteSections)
+                }
+                .buttonStyle(.borderless)
+                .help("Recently Deleted (\(cachedTrash.totalCount))")
+            }
+            .padding(.horizontal, 10)
+
+            List(selection: $selectedSectionID) {
+                ForEach(ungroupedSections) { section in
+                    sectionRow(section, indented: false)
+                }
+                ForEach(cachedOrg.sectionGroups) { group in
+                    HStack(spacing: 6) {
+                        Button {
+                            updateOrganization { $0.toggleGroupCollapsed(group.id) }
+                        } label: {
+                            Image(systemName: group.isCollapsed ? "chevron.right" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .frame(width: 12)
+                        }
+                        .buttonStyle(.plain)
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Text(group.name).font(.callout.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                    }
+                    .listRowBackground(appearance.theme == .classic ? nil : Color.clear)
+                    .contextMenu {
+                        Button("Rename Group…") {
+                            editingGroupID = group.id
+                            groupNameInput = group.name
+                            showingGroupEditor = true
+                        }
+                        Button("Add Section to Group") {
+                            let section = Section(name: "Section \(notebook.sections.count + 1)",
+                                                  colorHex: SectionTabColor.nextColor(in: notebook.sections))
+                            notebook.sections.append(section)
+                            updateOrganization { $0.assignSection(section.id, toGroup: group.id) }
+                            selectedSectionID = section.id
+                        }
+                        Divider()
+                        Button("Ungroup & Delete Group", role: .destructive) {
+                            updateOrganization { $0.deleteGroup(group.id) }
+                        }
+                    }
+                    if !group.isCollapsed {
+                        let memberSections = group.sectionIDs.compactMap { sid in
+                            notebook.sections.first(where: { $0.id == sid })
+                        }
+                        ForEach(memberSections) { section in
+                            sectionRow(section, indented: true)
+                        }
+                    }
+                }
             }.listStyle(.sidebar)
                 .scrollContentBackground(appearance.theme == .classic ? .automatic : .hidden)
-            HStack {
-                Button(action: addSection) { Label("Section", systemImage: "plus") }; Spacer()
+
+            HStack(spacing: 8) {
+                Button(action: addSection) { Label("Section", systemImage: "plus") }
+                Button {
+                    editingGroupID = nil
+                    groupNameInput = "Section Group"
+                    showingGroupEditor = true
+                } label: { Label("Group", systemImage: "folder.badge.plus") }
+                Spacer()
                 if importBusy { ProgressView().controlSize(.small) }
-            }.padding(10)
+            }
+            .font(.system(size: 12))
+            .buttonStyle(.borderless)
+            .padding(10)
         }.padding(.top, 8)
     }
+
+    @ViewBuilder
+    private func sectionRow(_ section: Section, indented: Bool) -> some View {
+        HStack {
+            Circle().fill(Color(hex: section.colorHex)).frame(width: 9, height: 9)
+            Text(section.name).lineLimit(2)
+        }
+        .padding(.leading, indented ? 16 : 0)
+        .listRowBackground(appearance.theme == .classic ? nil : Color.clear)
+        .tag(section.id)
+        .contextMenu {
+            Button("Rename…") { renameSection(section.id) }
+            Button("Duplicate Section") { duplicateSection(section.id) }
+            Menu("Section color") {
+                ForEach(SectionTabColor.palette) { choice in
+                    Button(choice.name) { setSectionColor(section.id, choice.hex) }
+                }
+            }
+            Menu("Section Group") {
+                Button("Top Level (Ungrouped)") {
+                    updateOrganization { $0.assignSection(section.id, toGroup: nil) }
+                }
+                if !cachedOrg.sectionGroups.isEmpty {
+                    Divider()
+                    ForEach(cachedOrg.sectionGroups) { group in
+                        Button(group.name) {
+                            updateOrganization { $0.assignSection(section.id, toGroup: group.id) }
+                        }
+                    }
+                }
+                Divider()
+                Button("New Section Group…") {
+                    editingGroupID = nil
+                    groupNameInput = "New Group"
+                    showingGroupEditor = true
+                }
+            }
+            Divider()
+            Button("Move Up") { moveSection(section.id, -1) }
+            Button("Move Down") { moveSection(section.id, 1) }
+            Divider()
+            Button("Delete Section", role: .destructive) { deleteSection(section.id) }
+        }
+    }
+
     private var selectedSection: Section? { notebook.sections.first { $0.id == selectedSectionID } }
     private struct SearchResult: Identifiable, Sendable { var section: Section; var page: Page; var id: UUID { page.id } }
+
+    private var favoriteSearchResults: [SearchResult] {
+        notebook.sections.flatMap { section in
+            section.pageIDs.compactMap { id -> SearchResult? in
+                guard cachedOrg.isFavorite(id), let page = notebook.pages[id] else { return nil }
+                return SearchResult(section: section, page: page)
+            }
+        }
+    }
+
     @ViewBuilder private var pageList: some View {
         if !query.isEmpty {
             List {
                 ForEach(cachedSearchResults) { result in
                     Button {
+                        showingFavoritesOnly = false
                         selectedSectionID = result.section.id; selectedPageID = result.page.id
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
@@ -229,28 +428,94 @@ struct NotebookRootView: View {
                 }
             }.scrollContentBackground(appearance.theme == .classic ? .automatic : .hidden)
              .overlay { if cachedSearchResults.isEmpty { Text("No matching pages").foregroundStyle(.secondary) } }
-        } else if let section = selectedSection {
+        } else if showingFavoritesOnly {
             VStack(spacing: 0) {
+                HStack {
+                    Label("Favorites", systemImage: "star.fill").font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                    Spacer()
+                    Button("Show Section") { showingFavoritesOnly = false }.font(.caption).buttonStyle(.borderless)
+                }.padding(.horizontal, 10).padding(.vertical, 6)
+                Divider()
+                List {
+                    ForEach(favoriteSearchResults) { result in
+                        Button {
+                            selectedSectionID = result.section.id; selectedPageID = result.page.id
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(result.page.displayTitle).foregroundStyle(.primary).lineLimit(2)
+                                Text(result.section.name).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.buttonStyle(.plain)
+                            .listRowBackground(appearance.theme == .classic ? nil : Color.clear)
+                            .contextMenu {
+                                Button("Remove from Favorites") { updateOrganization { $0.toggleFavorite(result.page.id) } }
+                            }
+                    }
+                }.scrollContentBackground(appearance.theme == .classic ? .automatic : .hidden)
+                 .overlay { if favoriteSearchResults.isEmpty { Text("No favorite pages yet").foregroundStyle(.secondary) } }
+            }
+        } else if let section = selectedSection {
+            let currentSort = cachedOrg.sortOrder(for: section.id)
+            let orderedIDs = cachedOrg.orderedPageIDs(in: section, pages: notebook.pages)
+            VStack(spacing: 0) {
+                HStack {
+                    Text(section.name).font(.caption.weight(.semibold)).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                    Menu {
+                        ForEach(PageSortOrder.allCases, id: \.self) { order in
+                            Button(order == currentSort ? "✓ \(order.displayName)" : order.displayName) {
+                                updateOrganization { $0.setSortOrder(order, for: section.id) }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down").font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .help("Sort pages (\(currentSort.displayName))")
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                Divider()
                 List(selection: $selectedPageID) {
-                    ForEach(section.pageIDs, id: \.self) { pageID in
+                    ForEach(orderedIDs, id: \.self) { pageID in
                         if let page = notebook.pages[pageID] {
-                            Text(page.displayTitle).lineLimit(2).padding(.leading, CGFloat(page.level) * 14).tag(pageID)
-                                .listRowBackground(appearance.theme == .classic ? nil : Color.clear)
-                                .contextMenu {
-                                    Button("Duplicate Page") { duplicatePage(pageID) }
-                                    Button("Copy Link to Page") {
-                                        let link = "kiyobumi://page/\(pageID.uuidString.lowercased())"
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(link, forType: .string)
-                                    }
-                                    Divider()
-                                    Button("Move Up") { movePage(pageID, by: -1) }
-                                    Button("Move Down") { movePage(pageID, by: 1) }
-                                    Button("Indent as Subpage") { notebook.pages[pageID]?.level = min(2, page.level + 1) }
-                                    Button("Outdent") { notebook.pages[pageID]?.level = max(0, page.level - 1) }
-                                    Divider()
-                                    Button("Delete Page", role: .destructive) { deletePage(pageID) }
+                            let isFav = cachedOrg.isFavorite(pageID)
+                            HStack(spacing: 5) {
+                                Text(page.displayTitle).lineLimit(2)
+                                Spacer(minLength: 2)
+                                if isFav {
+                                    Image(systemName: "star.fill").font(.caption2).foregroundStyle(.orange)
                                 }
+                            }
+                            .padding(.leading, currentSort == .manual ? CGFloat(page.level) * 14 : 0)
+                            .tag(pageID)
+                            .listRowBackground(appearance.theme == .classic ? nil : Color.clear)
+                            .contextMenu {
+                                Button(isFav ? "Remove from Favorites" : "Add to Favorites") {
+                                    updateOrganization { $0.toggleFavorite(pageID) }
+                                }
+                                Button("Duplicate Page") { duplicatePage(pageID) }
+                                Button("Copy Link to Page") {
+                                    let link = "kiyobumi://page/\(pageID.uuidString.lowercased())"
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(link, forType: .string)
+                                }
+                                Divider()
+                                Button("Copy Page to Notebook…") {
+                                    transferTarget = TransferRequest(pageID: pageID, pageTitle: page.displayTitle, moveMode: false)
+                                }
+                                Button("Move Page to Notebook…") {
+                                    transferTarget = TransferRequest(pageID: pageID, pageTitle: page.displayTitle, moveMode: true)
+                                }
+                                Divider()
+                                Button("Move Up") { movePage(pageID, by: -1) }.disabled(currentSort != .manual)
+                                Button("Move Down") { movePage(pageID, by: 1) }.disabled(currentSort != .manual)
+                                Button("Indent as Subpage") { notebook.pages[pageID]?.level = min(2, page.level + 1) }
+                                Button("Outdent") { notebook.pages[pageID]?.level = max(0, page.level - 1) }
+                                Divider()
+                                Button("Page History…") { selectedPageID = pageID; showingBackups = true }
+                                Button("Delete Page", role: .destructive) { deletePage(pageID) }
+                            }
                         }
                     }.onDelete(perform: deletePages)
                 }
@@ -266,6 +531,7 @@ struct NotebookRootView: View {
             }
         } else { Text("Select a section").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
     }
+
     @ViewBuilder private var detail: some View {
         if let pid = selectedPageID, notebook.pages[pid] != nil {
             PageEditorView(page: pageBinding(pageID: pid), media: $media,
@@ -298,25 +564,44 @@ struct NotebookRootView: View {
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+
     private var sectionTabs: SectionTabStrip {
         SectionTabStrip(sections: notebook.sections, selectedSectionID: selectedSectionID,
                         onSelect: selectSection, onAdd: addSection, onRename: renameSection,
                         onColor: setSectionColor, onMove: moveSection, onDelete: deleteSection)
     }
+
     private func selectSection(_ id: UUID) {
         guard notebook.sections.contains(where: { $0.id == id }) else { return }
         query = ""
+        showingFavoritesOnly = false
         selectedSectionID = id
         selectFirstPage()
     }
+
     private func renameSection(_ id: UUID) {
         guard let section = notebook.sections.first(where: { $0.id == id }) else { return }
         renamingSection = id; sectionName = section.name; showingRename = true
     }
+
+    private func duplicateSection(_ id: UUID) {
+        var headers = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+        guard let cloned = NotebookOrganizationOperations.duplicateSection(id, in: &notebook, headers: &headers) else { return }
+        if !headers.subheaders.isEmpty {
+            ancillary[PageHeaderMetadata.fileName] = try? headers.storedFile()
+        }
+        if let groupID = cachedOrg.groupID(for: id) {
+            updateOrganization { $0.assignSection(cloned.id, toGroup: groupID) }
+        }
+        selectedSectionID = cloned.id
+        selectedPageID = cloned.pageIDs.first
+    }
+
     private func setSectionColor(_ id: UUID, _ hex: String) {
         guard let i = notebook.sections.firstIndex(where: { $0.id == id }) else { return }
         notebook.sections[i].colorHex = hex
     }
+
     private func merge(_ result: OneNoteImportResult) throws {
         guard Set(result.document.notebook.pages.keys).isDisjoint(with: Set(notebook.pages.keys)),
               Set(result.document.media.keys).isDisjoint(with: Set(media.keys)) else {
@@ -329,20 +614,24 @@ struct NotebookRootView: View {
         importReport = result.report; showingReport = true; query = ""
         if let section = result.document.notebook.sections.first { selectedSectionID = section.id; selectedPageID = section.pageIDs.first }
     }
+
     private func pageBinding(pageID: UUID) -> Binding<Page> {
         Binding(get: { notebook.pages[pageID] ?? Page() }, set: { value in
             var updated = value; updated.modifiedAt = Date(); notebook.pages[pageID] = updated
+            NotebookBackupManager.shared.createAutomaticBackupIfDue(notebook: notebook, subheaders: cachedHeaders.subheaders)
         })
     }
+
     private func subheaderBinding(pageID: UUID) -> Binding<String> {
         Binding(get: {
-            (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName]))?.text(for: pageID) ?? ""
+            cachedHeaders.text(for: pageID)
         }, set: { text in
             if updateSubheaders({ $0.set(text, for: pageID) }) {
                 notebook.pages[pageID]?.modifiedAt = Date()
             }
         })
     }
+
     @discardableResult
     private func updateSubheaders(_ change: (inout PageHeaderMetadata) -> Void) -> Bool {
         do {
@@ -350,41 +639,67 @@ struct NotebookRootView: View {
             change(&headers)
             if headers.subheaders.isEmpty { ancillary.removeValue(forKey: PageHeaderMetadata.fileName) }
             else { ancillary[PageHeaderMetadata.fileName] = try headers.storedFile() }
+            cachedHeaders = headers
             return true
         } catch { headerError = error.localizedDescription; return false }
     }
+
+    private func updateOrganization(_ change: (inout NotebookOrganizationMetadata) -> Void) {
+        do {
+            var org = try NotebookOrganizationMetadata.read(ancillary[NotebookOrganizationMetadata.fileName])
+            change(&org)
+            org.prune(validSectionIDs: Set(notebook.sections.map(\.id)), validPageIDs: Set(notebook.pages.keys))
+            if org.isEmpty { ancillary.removeValue(forKey: NotebookOrganizationMetadata.fileName) }
+            else { ancillary[NotebookOrganizationMetadata.fileName] = try org.storedFile() }
+            cachedOrg = org
+        } catch { headerError = error.localizedDescription }
+    }
+
+    private func saveTrash(_ trash: NotebookTrashMetadata) {
+        do {
+            if trash.isEmpty { ancillary.removeValue(forKey: NotebookTrashMetadata.fileName) }
+            else { ancillary[NotebookTrashMetadata.fileName] = try trash.storedFile() }
+            cachedTrash = trash
+        } catch { headerError = error.localizedDescription }
+    }
+
     private func moveSection(_ id: UUID, _ delta: Int) {
         guard let i = notebook.sections.firstIndex(where: { $0.id == id }), notebook.sections.indices.contains(i + delta) else { return }
         notebook.sections.swapAt(i, i + delta)
     }
+
     private func movePage(_ id: UUID, by delta: Int) {
         guard let si = notebook.sections.firstIndex(where: { $0.pageIDs.contains(id) }),
               let i = notebook.sections[si].pageIDs.firstIndex(of: id), notebook.sections[si].pageIDs.indices.contains(i + delta) else { return }
         notebook.sections[si].pageIDs.swapAt(i, i + delta)
     }
+
     private func duplicatePage(_ id: UUID) {
-        guard var copy = notebook.pages[id], let si = notebook.sections.firstIndex(where: { $0.pageIDs.contains(id) }),
+        guard let original = notebook.pages[id], let si = notebook.sections.firstIndex(where: { $0.pageIDs.contains(id) }),
               let index = notebook.sections[si].pageIDs.firstIndex(of: id) else { return }
-        copy.id = UUID(); copy.title += " (copy)"; copy.createdAt = Date(); copy.modifiedAt = Date()
-        copy.elements = copy.elements.map { var element = $0; element.id = UUID(); return element }
+        var copy = NotebookOrganizationOperations.clonePageWithFreshIDs(original)
+        copy.title = original.title + " (copy)"
         notebook.pages[copy.id] = copy; notebook.sections[si].pageIDs.insert(copy.id, at: index + 1); selectedPageID = copy.id
-        if let headers = try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName]) {
-            let text = headers.text(for: id)
-            if !text.isEmpty { updateSubheaders { $0.set(text, for: copy.id) } }
-        }
+        let text = cachedHeaders.text(for: id)
+        if !text.isEmpty { updateSubheaders { $0.set(text, for: copy.id) } }
     }
+
     private func deletePage(_ id: UUID) {
         guard let section = selectedSection, let i = section.pageIDs.firstIndex(of: id) else { return }
         deletePages(at: IndexSet(integer: i))
     }
+
     private func deleteSection(_ id: UUID) {
-        guard let i = notebook.sections.firstIndex(where: { $0.id == id }) else { return }; deleteSections(at: IndexSet(integer: i))
+        guard let i = notebook.sections.firstIndex(where: { $0.id == id }) else { return }
+        deleteSections(at: IndexSet(integer: i))
     }
+
     private func addSection() {
         let section = Section(name: "Section \(notebook.sections.count + 1)",
                               colorHex: SectionTabColor.nextColor(in: notebook.sections))
         notebook.sections.append(section); selectedSectionID = section.id
     }
+
     private func addTemplatePage(_ page: Page, _ files: [String: StoredFile], _ subtitle: String) {
         guard let sid = selectedSectionID, let index = notebook.sections.firstIndex(where: { $0.id == sid }) else { return }
         guard updateSubheaders({ $0.set(subtitle, for: page.id) }) else { return }
@@ -393,14 +708,17 @@ struct NotebookRootView: View {
         notebook.sections[index].pageIDs.append(page.id)
         selectedPageID = page.id
     }
+
     private func addPage() {
         guard let sid = selectedSectionID, let i = notebook.sections.firstIndex(where: { $0.id == sid }) else { return }
         let page = Page(); notebook.pages[page.id] = page; notebook.sections[i].pageIDs.append(page.id); selectedPageID = page.id
     }
+
     private var canAddSubpage: Bool {
         guard let section = selectedSection, let id = selectedPageID else { return false }
         return PageHierarchy.subpageInsertionIndex(after: id, in: section, pages: notebook.pages) != nil
     }
+
     private func addSubpage() {
         guard let sid = selectedSectionID, let parentID = selectedPageID,
               let parent = notebook.pages[parentID], let i = notebook.sections.firstIndex(where: { $0.id == sid }),
@@ -410,25 +728,134 @@ struct NotebookRootView: View {
         notebook.sections[i].pageIDs.insert(page.id, at: insertion)
         selectedPageID = page.id
     }
+
     private func deleteSections(at offsets: IndexSet) {
-        let removed = offsets.map { notebook.sections[$0] }; notebook.sections.remove(atOffsets: offsets)
-        for section in removed { for id in section.pageIDs { notebook.pages.removeValue(forKey: id) } }
-        updateSubheaders { $0.remove(removed.flatMap(\.pageIDs)) }
-        if removed.contains(where: { $0.id == selectedSectionID }) { selectedSectionID = notebook.sections.first?.id }
+        let ids = offsets.map { notebook.sections[$0].id }
+        var headers = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+        var trash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
+        for sid in ids {
+            _ = NotebookOrganizationOperations.softDeleteSection(sid, in: &notebook, headers: &headers, trash: &trash)
+        }
+        updateSubheaders { $0 = headers }
+        saveTrash(trash)
+        updateOrganization { _ in }
+        if ids.contains(where: { $0 == selectedSectionID }) { selectedSectionID = notebook.sections.first?.id }
     }
+
     private func deletePages(at offsets: IndexSet) {
         guard let sid = selectedSectionID, let i = notebook.sections.firstIndex(where: { $0.id == sid }) else { return }
-        let removed = offsets.map { notebook.sections[i].pageIDs[$0] }; notebook.sections[i].pageIDs.remove(atOffsets: offsets)
-        for id in removed { notebook.pages.removeValue(forKey: id) }
-        updateSubheaders { $0.remove(removed) }
-        if removed.contains(selectedPageID ?? UUID()) { selectedPageID = notebook.sections[i].pageIDs.first }
+        let ordered = cachedOrg.orderedPageIDs(in: notebook.sections[i], pages: notebook.pages)
+        let removedIDs = offsets.compactMap { ordered.indices.contains($0) ? ordered[$0] : nil }
+        var headers = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+        var trash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
+        for pid in removedIDs {
+            _ = NotebookOrganizationOperations.softDeletePage(pid, from: sid, in: &notebook, headers: &headers, trash: &trash)
+        }
+        updateSubheaders { $0 = headers }
+        saveTrash(trash)
+        updateOrganization { _ in }
+        if let cur = selectedPageID, removedIDs.contains(cur) {
+            selectedPageID = notebook.sections[i].pageIDs.first
+        }
     }
+
+    private func restoreDeletedPage(_ itemID: UUID) {
+        var headers = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+        var trash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
+        if let restored = NotebookOrganizationOperations.restorePage(itemID, into: &notebook, headers: &headers, trash: &trash) {
+            updateSubheaders { $0 = headers }
+            saveTrash(trash)
+            selectedSectionID = restored.sectionID
+            selectedPageID = restored.pageID
+        }
+    }
+
+    private func restoreDeletedSection(_ itemID: UUID) {
+        var headers = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+        var trash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
+        if let section = NotebookOrganizationOperations.restoreSection(itemID, into: &notebook, headers: &headers, trash: &trash) {
+            updateSubheaders { $0 = headers }
+            saveTrash(trash)
+            selectedSectionID = section.id
+            selectedPageID = section.pageIDs.first
+        }
+    }
+
+    private func permanentlyDeletePage(_ itemID: UUID) {
+        var trash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
+        trash.deletedPages.removeAll { $0.id == itemID }
+        saveTrash(trash)
+    }
+
+    private func permanentlyDeleteSection(_ itemID: UUID) {
+        var trash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
+        trash.deletedSections.removeAll { $0.id == itemID }
+        saveTrash(trash)
+    }
+
+    private func emptyTrash() {
+        saveTrash(NotebookTrashMetadata())
+    }
+
+    private func restorePageRevision(_ versionPage: Page, subheader: String, asCopy: Bool) {
+        if asCopy {
+            guard let sid = selectedSectionID, let idx = notebook.sections.firstIndex(where: { $0.id == sid }) else { return }
+            var copy = NotebookOrganizationOperations.clonePageWithFreshIDs(versionPage)
+            copy.title = versionPage.displayTitle + " (restored)"
+            notebook.pages[copy.id] = copy
+            notebook.sections[idx].pageIDs.append(copy.id)
+            if !subheader.isEmpty { updateSubheaders { $0.set(subheader, for: copy.id) } }
+            selectedPageID = copy.id
+        } else {
+            guard let pid = selectedPageID, notebook.pages[pid] != nil else { return }
+            var restored = versionPage
+            restored.id = pid
+            restored.modifiedAt = Date()
+            notebook.pages[pid] = restored
+            updateSubheaders { $0.set(subheader, for: pid) }
+        }
+    }
+
+    private func transferPage(_ req: TransferRequest, to destinationURL: URL) {
+        if let current = fileURL, current.standardizedFileURL == destinationURL.standardizedFileURL {
+            headerError = "Choose a different notebook to transfer this page."
+            return
+        }
+        if let openDoc = NSDocumentController.shared.document(for: destinationURL), openDoc.isDocumentEdited {
+            headerError = "Save the destination notebook before copying or moving pages into it."
+            return
+        }
+        var sourceDoc = NotebookDocument(notebook: notebook)
+        sourceDoc.media = media
+        sourceDoc.ancillary = ancillary
+        do {
+            _ = try NotebookOrganizationOperations.copyPageToNotebookFile(
+                pageID: req.pageID,
+                from: sourceDoc,
+                destinationURL: destinationURL
+            )
+            if req.moveMode, let sid = notebook.sections.first(where: { $0.pageIDs.contains(req.pageID) })?.id {
+                var headers = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+                var trash = (try? NotebookTrashMetadata.read(ancillary[NotebookTrashMetadata.fileName])) ?? NotebookTrashMetadata()
+                _ = NotebookOrganizationOperations.softDeletePage(req.pageID, from: sid, in: &notebook, headers: &headers, trash: &trash)
+                updateSubheaders { $0 = headers }
+                saveTrash(trash)
+                updateOrganization { _ in }
+                if selectedPageID == req.pageID { selectFirstPage() }
+            }
+        } catch {
+            headerError = error.localizedDescription
+        }
+    }
+
     private func selectInitial() {
         if selectedSectionID == nil { selectedSectionID = notebook.sections.first?.id }; selectFirstPage()
     }
+
     private func selectFirstPage() {
         guard let section = selectedSection else { selectedPageID = nil; return }
-        if let current = selectedPageID, section.pageIDs.contains(current) { return }; selectedPageID = section.pageIDs.first
+        if let current = selectedPageID, section.pageIDs.contains(current) { return }
+        selectedPageID = cachedOrg.orderedPageIDs(in: section, pages: notebook.pages).first ?? section.pageIDs.first
     }
 }
 
