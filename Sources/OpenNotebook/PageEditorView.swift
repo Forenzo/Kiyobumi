@@ -14,8 +14,9 @@ struct PageEditorView: View {
     @KiyobumiState private var showingPaperDesign = false
     @KiyobumiState private var showingTemplates = false
     var sectionPages: () -> [PrintPageSnapshot] = { [] }
+    var notebookLinkTargets: () -> [NotebookPageLinkTarget] = { [] }
     @KiyobumiState private var resizeStart: Frame?
-    @KiyobumiState private var borderMoveStart: Frame?
+    @KiyobumiState private var borderMoveStart: [UUID: Frame]?
     @AppStorage("textHighlightColor") private var highlightColor = "#FFF176"
     @AppStorage("automaticallyPushContentDown") private var automaticallyPushContentDown = true
     @KiyobumiState private var insertionPanel: NSOpenPanel?
@@ -49,9 +50,20 @@ struct PageEditorView: View {
     @KiyobumiState private var strokeWidth: Double = 3
     @KiyobumiState private var zoom: CGFloat = 1
     @KiyobumiState private var selectedElementID: UUID?
+    @KiyobumiState private var selectedElementIDs: Set<UUID> = []
     @KiyobumiState private var editingTextID: UUID?
     @KiyobumiState private var liveStroke: Stroke?
     @KiyobumiState private var moveInfo: MoveInfo?
+    @KiyobumiState private var marqueeOrigin: CGPoint?
+    @KiyobumiState private var marqueeRect: CGRect?
+    @KiyobumiState private var dropTargeted = false
+    @KiyobumiState private var croppingElementID: UUID?
+    @KiyobumiState private var showingLinkPicker = false
+    @KiyobumiState private var showingFindReplace = false
+    @KiyobumiState private var findQuery = ""
+    @KiyobumiState private var replaceQuery = ""
+    @KiyobumiState private var findCaseSensitive = false
+    @KiyobumiState private var findMatchIndex = 0
     @KiyobumiState private var lastTap: (time: Date, point: CGPoint)?
 
     private var headerHeight: CGFloat {
@@ -81,14 +93,27 @@ struct PageEditorView: View {
     }
 
     struct MoveInfo {
-        let id: UUID
-        let startFrame: Frame
+        let startFrames: [UUID: Frame]
         let startLocation: CGPoint
+    }
+
+    private struct IdentifiableUUID: Identifiable {
+        let id: UUID
+    }
+
+    private var activeSelectionIDs: Set<UUID> {
+        if !selectedElementIDs.isEmpty { return selectedElementIDs }
+        if let id = selectedElementID { return [id] }
+        return []
     }
 
     private var editorContent: some View {
         VStack(spacing: 0) {
             toolbar
+            if showingFindReplace {
+                Divider()
+                findReplaceBar
+            }
             Divider()
             if let tabs = sectionTabs { tabs }
             canvasArea
@@ -101,6 +126,36 @@ struct PageEditorView: View {
                 }
                 .sheet(isPresented: $showingTemplates) {
                     PageTemplateSheet(page: page, media: media, subtitle: subheader.wrappedValue, create: onTemplate)
+                }
+                .sheet(item: Binding(
+                    get: { croppingElementID.map(IdentifiableUUID.init) },
+                    set: { croppingElementID = $0?.id }
+                )) { item in
+                    if let element = page.elements.first(where: { $0.id == item.id }),
+                       case .image(let mediaName) = element.content {
+                        ImageCropSheet(
+                            mediaName: mediaName,
+                            imageData: media[mediaName]?.regularFileContents,
+                            crop: element.imageCrop,
+                            rotation: element.imageRotation ?? 0
+                        ) { crop, rotation in
+                            beginAction()
+                            _ = CanvasOperations.cropImage(item.id, crop: crop, in: &page.elements)
+                            if let idx = page.elements.firstIndex(where: { $0.id == item.id }) {
+                                let oldRot = page.elements[idx].imageRotation ?? 0
+                                let delta = ((rotation - oldRot) % 360 + 360) % 360
+                                if delta != 0 {
+                                    _ = CanvasOperations.rotateImage(item.id, deltaDegrees: delta, in: &page.elements)
+                                }
+                            }
+                            touch(); endAction()
+                        }
+                    }
+                }
+                .sheet(isPresented: $showingLinkPicker) {
+                    InternalPageLinkSheet(targets: notebookLinkTargets()) { target in
+                        insertInternalPageLink(target)
+                    }
                 }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -190,10 +245,23 @@ struct PageEditorView: View {
                     HStack(spacing: 10) {
                         insertMenu.frame(width: 30, height: 34)
                         Divider().frame(height: 26)
+                        arrangeMenu.frame(width: 30, height: 34)
+                        Divider().frame(height: 26)
                         paperMenu.frame(width: 30, height: 34)
                     }
                 }
                 ToolbarBox { historyControls }
+                ToolbarBox {
+                    Button {
+                        showingFindReplace.toggle()
+                        if !showingFindReplace { findMatchIndex = 0 }
+                    } label: {
+                        Image(systemName: "magnifyingglass").frame(width: 30, height: 34)
+                    }
+                    .tint(showingFindReplace ? .accentColor : .primary)
+                    .help("Find and replace on this page (⌘F)")
+                    .keyboardShortcut("f", modifiers: .command)
+                }
                 ToolbarBox { printMenu }
                 ToolbarBox { zoomControls }
                 ToolbarBox {
@@ -215,6 +283,51 @@ struct PageEditorView: View {
         .frame(height: 60)
         .background(RetroThemeBackground())
         .simultaneousGesture(TapGesture().onEnded { endSubheaderEditing() })
+    }
+
+    private var findMatches: [PageFindReplace.Match] {
+        guard showingFindReplace, !findQuery.isEmpty else { return [] }
+        return PageFindReplace.find(findQuery, in: page, caseSensitive: findCaseSensitive)
+    }
+
+    private var findReplaceBar: some View {
+        let matches = findMatches
+        let clampedIdx = matches.isEmpty ? 0 : min(max(0, findMatchIndex), matches.count - 1)
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Find on page…", text: $findQuery)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 180)
+                .onChange(of: findQuery) { _ in findMatchIndex = 0 }
+                .onSubmit { stepFindMatch(1) }
+            TextField("Replace with…", text: $replaceQuery)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 160)
+            Toggle("Aa", isOn: $findCaseSensitive)
+                .toggleStyle(.button)
+                .controlSize(.small)
+                .help("Match case")
+            Text(matches.isEmpty ? (findQuery.isEmpty ? "" : "0 matches") : "\(clampedIdx + 1) of \(matches.count)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(minWidth: 64)
+            Button { stepFindMatch(-1) } label: { Image(systemName: "chevron.up") }
+                .disabled(matches.isEmpty).help("Previous match")
+            Button { stepFindMatch(1) } label: { Image(systemName: "chevron.down") }
+                .disabled(matches.isEmpty).help("Next match")
+            Button("Replace") { replaceCurrentMatch() }
+                .disabled(matches.isEmpty)
+            Button("Replace All") { replaceAllMatches() }
+                .disabled(matches.isEmpty)
+            Spacer()
+            Button { showingFindReplace = false } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain).help("Close find and replace")
+        }
+        .font(.callout)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor))
     }
 
     private func chooseHighlight(_ color: String) {
@@ -290,6 +403,13 @@ struct PageEditorView: View {
                 } label: { Image(systemName: "chevron.down").font(.system(size: 10)).frame(width: 16, height: 34) }
                 .menuIndicator(.hidden).help("Highlight colour").accessibilityLabel("Highlight colour")
             }
+            Button { textTools.toggleFormatPainter() } label: {
+                Image(systemName: "paintbrush").frame(width: 28, height: 34)
+                    .background(RoundedRectangle(cornerRadius: 4)
+                        .fill(textTools.isFormatPainterActive ? Color.accentColor.opacity(0.2) : Color.clear))
+            }
+            .tint(textTools.isFormatPainterActive ? .accentColor : .primary)
+            .help(textTools.isFormatPainterActive ? "Format painter active: click a text box or table cell to apply" : "Format painter: copy current style and apply to next text box or cell")
             Menu {
                 Button("• Bullets") { textTools.list("• ") }
                 Button("1. Numbered list") { textTools.list("number") }
@@ -327,11 +447,15 @@ struct PageEditorView: View {
                 do { insertTable(rows: try TableText.parse(NSPasteboard.general.string(forType: .string) ?? "")) }
                 catch { imageError = error.localizedDescription }
             }
+            Divider()
             Button("Image…") {
                 let target = flowInsertionTarget()
                 chooseInsertionFile(title: "Insert image", types: [.image]) { url in
                     insertImageAsync(url, target: target)
                 }
+            }.disabled(insertionPanel != nil || printoutBusy || printingBusy)
+            Button("Paste image from clipboard") {
+                insertImageFromClipboard(target: flowInsertionTarget())
             }.disabled(insertionPanel != nil || printoutBusy || printingBusy)
             Button("Document printout…", action: choosePrintout)
                 .disabled(insertionPanel != nil || printoutBusy || printingBusy)
@@ -341,7 +465,76 @@ struct PageEditorView: View {
                     try insertAttachment(url, target: target)
                 }
             }.disabled(insertionPanel != nil || printoutBusy || printingBusy)
+            Divider()
+            Button("Link to page…") {
+                showingLinkPicker = true
+            }
         } label: { Image(systemName: "plus.square") }.help("Insert")
+    }
+
+    private var selectedImageElement: PageElement? {
+        guard let id = selectedElementID,
+              let el = page.elements.first(where: { $0.id == id }),
+              case .image = el.content else { return nil }
+        return el
+    }
+
+    private var selectedCollapsibleElement: PageElement? {
+        guard let id = selectedElementID,
+              let el = page.elements.first(where: { $0.id == id }) else { return nil }
+        if el.flowBlocks != nil { return el }
+        switch el.content {
+        case .text, .richText: return el
+        default: return nil
+        }
+    }
+
+    private var arrangeMenu: some View {
+        let sel = activeSelectionIDs
+        return Menu {
+            Button("Duplicate Selection") { duplicateSelection() }
+                .disabled(sel.isEmpty)
+            Divider()
+            Button("Group Selected Objects") { groupSelection() }
+                .disabled(sel.count < 2)
+            Button("Ungroup") { ungroupSelection() }
+                .disabled(!CanvasOperations.hasGroupedElement(sel, in: page.elements))
+            Divider()
+            Menu("Align Objects") {
+                Button("Align Left") { alignSelection(.left) }
+                Button("Align Center") { alignSelection(.centerHorizontal) }
+                Button("Align Right") { alignSelection(.right) }
+                Divider()
+                Button("Align Top") { alignSelection(.top) }
+                Button("Align Middle") { alignSelection(.centerVertical) }
+                Button("Align Bottom") { alignSelection(.bottom) }
+            }.disabled(sel.count < 2)
+            Menu("Layer Order") {
+                Button("Bring to Front") { reorderSelection(.bringToFront) }
+                Button("Bring Forward") { reorderSelection(.bringForward) }
+                Button("Send Backward") { reorderSelection(.sendBackward) }
+                Button("Send to Back") { reorderSelection(.sendToBack) }
+            }.disabled(sel.isEmpty || page.elements.count < 2)
+            if let img = selectedImageElement {
+                Divider()
+                Menu("Image") {
+                    Button("Rotate 90° Left") { rotateSelectedImage(img.id, delta: -90) }
+                    Button("Rotate 90° Right") { rotateSelectedImage(img.id, delta: 90) }
+                    Button("Crop & Rotate…") { finishEditing(); croppingElementID = img.id }
+                    if img.imageCrop != nil || (img.imageRotation ?? 0) != 0 {
+                        Divider()
+                        Button("Reset Crop & Rotation") { resetImageTransform(img.id) }
+                    }
+                }
+            }
+            if let note = selectedCollapsibleElement {
+                Divider()
+                Button(note.isCollapsed == true ? "Expand Note" : "Collapse Note") {
+                    toggleSelectedCollapse(note.id)
+                }
+            }
+        } label: { Image(systemName: "square.on.square") }
+        .help("Arrange, group, duplicate, align, order, crop and collapse objects")
     }
 
     private var paperMenu: some View {
@@ -370,7 +563,7 @@ struct PageEditorView: View {
                 .disabled(undoPages.isEmpty && actionStart == nil).help("Undo page action")
             Button { finishEditing(); redo() } label: { Image(systemName: "arrow.uturn.forward").frame(width: 28, height: 34) }
                 .disabled(redoPages.isEmpty).help("Redo page action")
-            Button(action: deleteSelection) { Image(systemName: "trash").frame(width: 28, height: 34) }.disabled(selectedElementID == nil).help("Delete selected element")
+            Button(action: deleteSelection) { Image(systemName: "trash").frame(width: 28, height: 34) }.disabled(activeSelectionIDs.isEmpty).help("Delete selected element(s)")
         }
     }
 
@@ -555,14 +748,15 @@ struct PageEditorView: View {
             }.allowsHitTesting(false)
             ForEach(textElements) { element in
                 ElementView(element: elementBinding(element.id), imageData: imageData(for: element),
-                            isSelected: selectedElementID == element.id, isEditing: editingTextID == element.id,
+                            isSelected: activeSelectionIDs.contains(element.id), isEditing: editingTextID == element.id,
                             onDoneEditing: { finishEditing() }, onSaveAttachment: { exportAttachment(element) },
                             textTools: textTools,
                             onMove: { moveBox(element.id, translation: $0) },
                             onMoveEnd: { borderMoveStart = nil; touch(); endAction() },
                             onRequestEditing: {
                                 tool = .select
-                                selectedElementID = element.id; editingTextID = element.id
+                                selectSingle(element.id)
+                                editingTextID = element.id
                             }, mediaLookup: { imageData(for: $0) }, saveEmbeddedAttachment: exportAttachment,
                             onCheckpointUndo: { checkpointUndo() })
                     .allowsHitTesting(tool == .select || (tool == .text && element.isText))
@@ -570,10 +764,28 @@ struct PageEditorView: View {
                     .id(element.id)
             }
             InkLayerView(inkElements: inkElements, liveStroke: liveStroke).allowsHitTesting(false)
+            if let rect = marqueeRect {
+                let norm = rect.standardized
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.12))
+                    .overlay(Rectangle().strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                    .frame(width: norm.width, height: norm.height)
+                    .offset(x: norm.minX, y: norm.minY)
+                    .allowsHitTesting(false)
+            }
+            if dropTargeted {
+                Rectangle()
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 5]))
+                    .background(Color.accentColor.opacity(0.05))
+                    .allowsHitTesting(false)
+            }
         }
         .frame(width: bodySize.width, height: bodySize.height, alignment: .topLeading)
         .coordinateSpace(name: "page")
         .environment(\.colorScheme, .light)
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers, location in
+            handleDroppedFiles(providers, at: location)
+        }
         .overlay(alignment: .topLeading) {
             CanvasMiddleClick(canvasSize: bodySize,
                               enabled: !printingBusy && !printoutBusy && !importBusy && !showingPaperDesign && !showingTemplates,
@@ -581,11 +793,11 @@ struct PageEditorView: View {
                               onCreate: addTextBox)
                 .frame(width: bodySize.width, height: bodySize.height)
         }
-        .background(CanvasKeyboard(canDelete: selectedElementID != nil && editingTextID == nil && !editingTitle && !editingSubheader && !printingBusy && !printoutBusy,
+        .background(CanvasKeyboard(canDelete: !activeSelectionIDs.isEmpty && editingTextID == nil && !editingTitle && !editingSubheader && !printingBusy && !printoutBusy,
                                    onDelete: deleteSelection))
         .overlay(alignment: .topLeading) {
-            if tool == .select, let id = selectedElementID,
-               let element = page.elements.first(where: { $0.id == id }), !isInk(element) {
+            if tool == .select, activeSelectionIDs.count == 1, let id = selectedElementID,
+               let element = page.elements.first(where: { $0.id == id }), !isInk(element), element.isCollapsed != true {
                 ElementResizeHandles(width: element.frame.width, height: element.frame.height, allowsHeightResize: !isTable(element),
                     onChange: { drag, corner in resizeElement(id, drag: drag, corner: corner) },
                     onEnd: { resizeStart = nil; touch(); endAction() })
@@ -618,12 +830,14 @@ struct PageEditorView: View {
     private func handleDragChanged(_ v: DragGesture.Value) {
         guard resizeStart == nil, borderMoveStart == nil else { return }
         if tool == .select, let id = hitTest(v.startLocation),
-           let element = page.elements.first(where: { $0.id == id }), element.isText || isTable(element) { return }
+           let element = page.elements.first(where: { $0.id == id }),
+           (element.isText || isTable(element)) && element.isCollapsed != true,
+           !NSEvent.modifierFlags.contains(.shift) { return }
         endSubheaderEditing()
-        beginAction()
         let p = v.location
         switch tool {
         case .pen, .highlighter:
+            beginAction()
             if liveStroke == nil {
                 liveStroke = Stroke(
                     kind: tool == .pen ? .pen : .highlighter,
@@ -634,6 +848,7 @@ struct PageEditorView: View {
             liveStroke?.points.append(StrokePoint(x: Double(p.x), y: Double(p.y)))
 
         case .eraser:
+            beginAction()
             eraseAt(p)
 
         case .text:
@@ -641,23 +856,62 @@ struct PageEditorView: View {
 
         case .select:
             if let m = moveInfo {
-                if let i = page.elements.firstIndex(where: { $0.id == m.id }) {
-                    page.elements[i].frame.x = max(0, m.startFrame.x + Double(v.location.x - m.startLocation.x))
-                    page.elements[i].frame.y = max(0, m.startFrame.y + Double(v.location.y - m.startLocation.y))
+                let dx = Double(v.location.x - m.startLocation.x)
+                let dy = Double(v.location.y - m.startLocation.y)
+                for (id, startFrame) in m.startFrames {
+                    if let i = page.elements.firstIndex(where: { $0.id == id }) {
+                        page.elements[i].frame.x = max(0, startFrame.x + dx)
+                        page.elements[i].frame.y = max(0, startFrame.y + dy)
+                    }
                 }
-            } else if !isTap(v), let hit = hitTest(v.startLocation) {
-                selectedElementID = hit
-                editingTextID = nil
-                moveInfo = MoveInfo(id: hit,
-                                    startFrame: frameOf(hit),
-                                    startLocation: v.startLocation)
+            } else if let origin = marqueeOrigin {
+                marqueeRect = CGRect(
+                    x: origin.x, y: origin.y,
+                    width: p.x - origin.x, height: p.y - origin.y
+                )
+            } else if !isTap(v) {
+                if let hit = hitTest(v.startLocation) {
+                    beginAction()
+                    var ids: Set<UUID>
+                    if activeSelectionIDs.contains(hit) {
+                        ids = CanvasOperations.expandSelectionWithGroups(activeSelectionIDs, in: page.elements)
+                    } else {
+                        ids = CanvasOperations.expandSelectionWithGroups([hit], in: page.elements)
+                    }
+                    selectedElementID = hit
+                    selectedElementIDs = ids
+                    editingTextID = nil
+                    var starts: [UUID: Frame] = [:]
+                    for id in ids { starts[id] = frameOf(id) }
+                    moveInfo = MoveInfo(startFrames: starts, startLocation: v.startLocation)
+                } else {
+                    marqueeOrigin = v.startLocation
+                    marqueeRect = CGRect(origin: v.startLocation, size: CGSize(width: p.x - v.startLocation.x, height: p.y - v.startLocation.y))
+                }
             }
         }
     }
 
     private func handleDragEnded(_ v: DragGesture.Value) {
         guard resizeStart == nil, borderMoveStart == nil else { return }
-        defer { moveInfo = nil; if editingTextID == nil && resizeStart == nil { endAction() } }
+        defer {
+            moveInfo = nil
+            marqueeOrigin = nil
+            marqueeRect = nil
+            if editingTextID == nil && resizeStart == nil { endAction() }
+        }
+
+        if let rect = marqueeRect {
+            let hits = CanvasOperations.elementsIntersecting(rect, in: page.elements)
+            if NSEvent.modifierFlags.contains(.shift) {
+                selectedElementIDs.formUnion(hits)
+            } else {
+                selectedElementIDs = hits
+            }
+            selectedElementID = selectedElementIDs.first
+            editingTextID = nil
+            return
+        }
 
         if let stroke = liveStroke {
             liveStroke = nil
@@ -672,6 +926,7 @@ struct PageEditorView: View {
         }
 
         if tool == .select && isTap(v) {
+            let shiftHeld = NSEvent.modifierFlags.contains(.shift)
             let now = Date()
             let isDoubleTap = lastTap.map {
                 now.timeIntervalSince($0.time) < 0.35 &&
@@ -680,12 +935,25 @@ struct PageEditorView: View {
             lastTap = (now, v.location)
 
             let hit = hitTest(v.startLocation)
+            if shiftHeld, let id = hit {
+                editingTextID = nil
+                let groupExpanded = CanvasOperations.expandSelectionWithGroups([id], in: page.elements)
+                if selectedElementIDs.contains(id) {
+                    selectedElementIDs.subtract(groupExpanded)
+                } else {
+                    selectedElementIDs.formUnion(groupExpanded)
+                }
+                selectedElementID = selectedElementIDs.first
+                return
+            }
             if isDoubleTap, let id = hit, isTextElement(id) {
-                selectedElementID = id
+                selectSingle(id)
                 editingTextID = id
             } else if let id = hit {
+                let expanded = CanvasOperations.expandSelectionWithGroups([id], in: page.elements)
                 selectedElementID = id
-                if let element = page.elements.first(where: { $0.id == id }), element.isText {
+                selectedElementIDs = expanded
+                if expanded.count == 1, let element = page.elements.first(where: { $0.id == id }), element.isText, element.isCollapsed != true {
                     let frame = element.frame
                     let inside = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
                         .insetBy(dx: 4, dy: 4).contains(v.startLocation)
@@ -693,7 +961,7 @@ struct PageEditorView: View {
                     else if !isTable(element) { editingTextID = id }
                 } else if editingTextID != id { editingTextID = nil }
             } else {
-                selectedElementID = nil
+                clearSelection()
                 editingTextID = nil
             }
         }
@@ -895,15 +1163,42 @@ struct PageEditorView: View {
         resizeElement(id, drag: CGSize(width: dx, height: dy), corner: dy != 0)
         resizeStart = nil; touch(); endAction()
     }
+    private func selectSingle(_ id: UUID) {
+        let expanded = CanvasOperations.expandSelectionWithGroups([id], in: page.elements)
+        selectedElementID = id
+        selectedElementIDs = expanded
+    }
+
+    private func clearSelection() {
+        selectedElementID = nil
+        selectedElementIDs = []
+    }
+
     private func moveBox(_ id: UUID, translation: CGSize) {
-        guard let index = page.elements.firstIndex(where: { $0.id == id }) else { return }
+        guard page.elements.contains(where: { $0.id == id }) else { return }
         if borderMoveStart == nil {
-            finishEditing(); beginAction(); tool = .select; selectedElementID = id
-            borderMoveStart = page.elements[index].frame
+            finishEditing(); beginAction(); tool = .select
+            let movingIDs: Set<UUID>
+            if activeSelectionIDs.contains(id) {
+                movingIDs = CanvasOperations.expandSelectionWithGroups(activeSelectionIDs, in: page.elements)
+            } else {
+                movingIDs = CanvasOperations.expandSelectionWithGroups([id], in: page.elements)
+            }
+            selectedElementID = id
+            selectedElementIDs = movingIDs
+            var starts: [UUID: Frame] = [:]
+            for elem in page.elements where movingIDs.contains(elem.id) {
+                starts[elem.id] = elem.frame
+            }
+            borderMoveStart = starts
         }
-        guard let start = borderMoveStart else { return }
-        page.elements[index].frame.x = max(0, start.x + Double(translation.width))
-        page.elements[index].frame.y = max(0, start.y + Double(translation.height))
+        guard let starts = borderMoveStart else { return }
+        for (elemID, start) in starts {
+            if let idx = page.elements.firstIndex(where: { $0.id == elemID }) {
+                page.elements[idx].frame.x = max(0, start.x + Double(translation.width))
+                page.elements[idx].frame.y = max(0, start.y + Double(translation.height))
+            }
+        }
         touch()
     }
     private func resizeElement(_ id: UUID, drag: CGSize, corner: Bool) {
@@ -928,10 +1223,219 @@ struct PageEditorView: View {
         if case .ink = element.content { return true }; return false
     }
     private func deleteSelection() {
-        guard let id = selectedElementID else { return }
+        let targets = activeSelectionIDs
+        guard !targets.isEmpty else { return }
         finishEditing(); beginAction()
-        page.elements.removeAll { $0.id == id }
-        selectedElementID = nil; textTools.prepareInsertion(); touch(); endAction()
+        page.elements.removeAll { targets.contains($0.id) }
+        clearSelection(); textTools.prepareInsertion(); touch(); endAction()
+    }
+
+    private func duplicateSelection() {
+        let targets = activeSelectionIDs
+        guard !targets.isEmpty else { return }
+        finishEditing(); beginAction()
+        let created = CanvasOperations.duplicate(targets, in: &page.elements)
+        selectedElementIDs = created
+        selectedElementID = created.first
+        touch(); endAction()
+    }
+
+    private func groupSelection() {
+        let targets = activeSelectionIDs
+        guard targets.count >= 2 else { return }
+        finishEditing(); beginAction()
+        if CanvasOperations.group(targets, in: &page.elements) != nil {
+            selectedElementIDs = CanvasOperations.expandSelectionWithGroups(targets, in: page.elements)
+            selectedElementID = selectedElementIDs.first
+            touch(); endAction()
+        } else {
+            endAction()
+        }
+    }
+
+    private func ungroupSelection() {
+        let targets = activeSelectionIDs
+        guard !targets.isEmpty else { return }
+        finishEditing(); beginAction()
+        if CanvasOperations.ungroup(targets, in: &page.elements) {
+            touch()
+        }
+        endAction()
+    }
+
+    private func alignSelection(_ alignment: CanvasAlignment) {
+        let targets = activeSelectionIDs
+        guard targets.count >= 2 else { return }
+        finishEditing(); beginAction()
+        if CanvasOperations.align(targets, alignment: alignment, in: &page.elements) {
+            touch()
+        }
+        endAction()
+    }
+
+    private func reorderSelection(_ order: CanvasLayerOrder) {
+        let targets = activeSelectionIDs
+        guard !targets.isEmpty else { return }
+        finishEditing(); beginAction()
+        if CanvasOperations.reorder(targets, order: order, in: &page.elements) {
+            touch()
+        }
+        endAction()
+    }
+
+    private func rotateSelectedImage(_ id: UUID, delta: Int) {
+        finishEditing(); beginAction()
+        if CanvasOperations.rotateImage(id, deltaDegrees: delta, in: &page.elements) {
+            touch()
+        }
+        endAction()
+    }
+
+    private func resetImageTransform(_ id: UUID) {
+        finishEditing(); beginAction()
+        _ = CanvasOperations.cropImage(id, crop: nil, in: &page.elements)
+        if let idx = page.elements.firstIndex(where: { $0.id == id }) {
+            let rot = page.elements[idx].imageRotation ?? 0
+            if rot != 0 {
+                _ = CanvasOperations.rotateImage(id, deltaDegrees: (360 - rot) % 360, in: &page.elements)
+            }
+        }
+        touch(); endAction()
+    }
+
+    private func toggleSelectedCollapse(_ id: UUID) {
+        finishEditing(); beginAction()
+        if CanvasOperations.toggleCollapse(id, in: &page.elements) {
+            touch()
+        }
+        endAction()
+    }
+
+    private func insertImageFromClipboard(target: FlowInsertion? = nil) {
+        guard let extracted = ClipboardImageHelper.extractImageData() else {
+            imageError = "No image found on the clipboard."
+            return
+        }
+        let targetPageID = page.id
+        let backingScale = NSScreen.main?.backingScaleFactor ?? 2
+        Task { @MainActor in
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (String, Data, CGSize)? in
+                let name = UUID().uuidString.lowercased() + "." + extracted.ext
+                guard let intrinsic = MediaPreviewCache.probeSize(data: extracted.data, mediaName: name),
+                      intrinsic.width > 0, intrinsic.height > 0 else { return nil }
+                let width = min(500.0, Double(intrinsic.width))
+                let height = width * Double(intrinsic.height) / Double(intrinsic.width)
+                let size = CGSize(width: width, height: height)
+                await MediaPreviewCache.shared.prewarm(mediaName: name, data: extracted.data, displaySize: size, backingScale: backingScale)
+                return (name, extracted.data, size)
+            }.value
+            guard page.id == targetPageID else { return }
+            guard let prepared else {
+                imageError = "The clipboard image could not be decoded."
+                return
+            }
+            insertPreparedImage(name: prepared.0, data: prepared.1, size: prepared.2, target: target)
+        }
+    }
+
+    private func insertInternalPageLink(_ target: NotebookPageLinkTarget) {
+        if editingTextID != nil && textTools.hasText {
+            beginAction()
+            textTools.insertLink(target.urlString, title: target.title)
+            touch(); endAction()
+            return
+        }
+        finishEditing(); beginAction()
+        var linkFormat = textTools.format
+        linkFormat.link = target.urlString
+        linkFormat.underline = true
+        linkFormat.colorHex = "#1A56DB"
+        let title = target.title
+        let rich = RichTextContent(
+            text: title,
+            runs: title.isEmpty ? [] : [TextSpan(location: 0, length: title.utf16.count, format: linkFormat)],
+            defaultFormat: textTools.format
+        )
+        let p = insertionPoint
+        let width = RichTextCodec.growingWidth(rich, current: 220)
+        let height = RichTextCodec.height(rich, width: width)
+        let element = PageElement(frame: Frame(x: Double(p.x), y: Double(p.y), width: width, height: height), content: .richText(rich))
+        page.elements.append(element)
+        selectSingle(element.id)
+        tool = .select
+        touch(); endAction()
+    }
+
+    private func handleDroppedFiles(_ providers: [NSItemProvider], at location: CGPoint) -> Bool {
+        guard !printingBusy && !printoutBusy else { return false }
+        var accepted = false
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "tif", "tiff", "bmp"]
+        let printoutExts: Set<String> = ["pdf", "doc", "docx", "odt", "rtf", "txt", "md", "markdown"]
+        for (index, provider) in providers.enumerated() where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            let offsetPoint = CGPoint(x: max(0, location.x + CGFloat(index) * 24), y: max(0, location.y + CGFloat(index) * 24))
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let resolvedURL: URL?
+                if let data = item as? Data {
+                    resolvedURL = URL(dataRepresentation: data, relativeTo: nil)
+                } else if let url = item as? URL {
+                    resolvedURL = url
+                } else if let str = item as? String {
+                    resolvedURL = URL(string: str)
+                } else {
+                    resolvedURL = nil
+                }
+                guard let url = resolvedURL else { return }
+                Task { @MainActor in
+                    let ext = url.pathExtension.lowercased()
+                    if imageExts.contains(ext) {
+                        insertImageAsync(url, at: offsetPoint)
+                    } else if printoutExts.contains(ext) {
+                        importPrintout(url)
+                    } else {
+                        do { try insertAttachment(url) }
+                        catch { imageError = String(error.localizedDescription.prefix(800)) }
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+
+    private func stepFindMatch(_ delta: Int) {
+        let matches = findMatches
+        guard !matches.isEmpty else { return }
+        findMatchIndex = ((findMatchIndex + delta) % matches.count + matches.count) % matches.count
+        let current = matches[findMatchIndex]
+        selectSingle(current.elementID)
+        printoutRevealID = current.elementID
+    }
+
+    private func replaceCurrentMatch() {
+        let matches = findMatches
+        guard !matches.isEmpty else { return }
+        let idx = min(max(0, findMatchIndex), matches.count - 1)
+        let match = matches[idx]
+        finishEditing(); beginAction()
+        if PageFindReplace.replace(match: match, with: replaceQuery, in: &page) {
+            touch(); endAction()
+            let remaining = findMatches
+            if !remaining.isEmpty {
+                findMatchIndex = idx % remaining.count
+                selectSingle(remaining[findMatchIndex].elementID)
+            }
+        } else {
+            endAction()
+        }
+    }
+
+    private func replaceAllMatches() {
+        guard !findQuery.isEmpty else { return }
+        finishEditing(); beginAction()
+        let replaced = PageFindReplace.replaceAll(findQuery, with: replaceQuery, in: &page, caseSensitive: findCaseSensitive)
+        if replaced > 0 { touch() }
+        endAction()
+        findMatchIndex = 0
     }
     private var printMenu: some View {
         Menu {
@@ -1134,7 +1638,7 @@ struct PageEditorView: View {
             return
         }
         page.elements.append(element)
-        selectedElementID = element.id
+        selectSingle(element.id)
         tool = .select
         touch(); endAction()
         printoutRevealID = element.id
@@ -1161,11 +1665,11 @@ struct PageEditorView: View {
     private func finishEditing() { textTools.finish(); editingTextID = nil; endAction() }
     private func undo() {
         guard let previous = undoPages.popLast() else { return }
-        redoPages.append(page); page = previous; selectedElementID = nil
+        redoPages.append(page); page = previous; clearSelection()
     }
     private func redo() {
         guard let next = redoPages.popLast() else { return }
-        undoPages.append(page); page = next; selectedElementID = nil
+        undoPages.append(page); page = next; clearSelection()
     }
 
     private func touch() { page.modifiedAt = Date() }

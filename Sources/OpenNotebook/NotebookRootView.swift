@@ -118,6 +118,13 @@ struct NotebookRootView: View {
             selectInitial()
             refreshHeaderCache()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .kiyobumiOpenPageLink)) { note in
+            guard let targetID = note.object as? UUID,
+                  let section = notebook.sections.first(where: { $0.pageIDs.contains(targetID) }) else { return }
+            query = ""
+            selectedSectionID = section.id
+            selectedPageID = targetID
+        }
         .onChange(of: selectedSectionID) { _ in selectFirstPage() }
         .onChange(of: ancillary[PageHeaderMetadata.fileName]) { _ in refreshHeaderCache() }
         .task(id: SearchTrigger(query: query, pageCount: notebook.pages.count, sectionCount: notebook.sections.count, headerCount: cachedHeaders.subheaders.count)) {
@@ -231,11 +238,18 @@ struct NotebookRootView: View {
                                 .listRowBackground(appearance.theme == .classic ? nil : Color.clear)
                                 .contextMenu {
                                     Button("Duplicate Page") { duplicatePage(pageID) }
+                                    Button("Copy Link to Page") {
+                                        let link = "kiyobumi://page/\(pageID.uuidString.lowercased())"
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(link, forType: .string)
+                                    }
+                                    Divider()
                                     Button("Move Up") { movePage(pageID, by: -1) }
                                     Button("Move Down") { movePage(pageID, by: 1) }
                                     Button("Indent as Subpage") { notebook.pages[pageID]?.level = min(2, page.level + 1) }
                                     Button("Outdent") { notebook.pages[pageID]?.level = max(0, page.level - 1) }
-                                    Button("Delete Page") { deletePage(pageID) }
+                                    Divider()
+                                    Button("Delete Page", role: .destructive) { deletePage(pageID) }
                                 }
                         }
                     }.onDelete(perform: deletePages)
@@ -264,6 +278,13 @@ struct NotebookRootView: View {
                                let section = notebook.sections.first { $0.pageIDs.contains(pid) }
                                return (section?.pageIDs ?? [pid]).compactMap { id in
                                    notebook.pages[id].map { PrintPageSnapshot(page: $0, subheader: headers?.text(for: id) ?? "") }
+                               }
+                           },
+                           notebookLinkTargets: {
+                               notebook.sections.flatMap { section in
+                                   section.pageIDs.compactMap { id in
+                                       notebook.pages[id].map { NotebookPageLinkTarget(id: id, title: $0.displayTitle, sectionName: section.name) }
+                                   }
                                }
                            }).id(pid)
         } else {
