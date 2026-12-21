@@ -68,7 +68,8 @@ final class MediaPreviewCacheTests: XCTestCase {
     func testSmallImageIsNotUpscaled() async throws {
         let cache = MediaPreviewCache()
         let small = try makePNG(width: 120, height: 80)
-        let image = try XCTUnwrap(await cache.loadPreview(mediaName: "small.png", data: small, maxPixelSize: 2048))
+        let loaded = await cache.loadPreview(mediaName: "small.png", data: small, maxPixelSize: 2048)
+        let image = try XCTUnwrap(loaded)
         XCTAssertEqual(image.size.width, 120, accuracy: 1)
         XCTAssertEqual(image.size.height, 80, accuracy: 1)
     }
@@ -82,7 +83,8 @@ final class MediaPreviewCacheTests: XCTestCase {
         )
         let pdfData = try XCTUnwrap(pdf.dataRepresentation())
         let cache = MediaPreviewCache()
-        let preview = try XCTUnwrap(await cache.loadPreview(mediaName: "sheet.pdf", data: pdfData, maxPixelSize: 1024))
+        let loaded = await cache.loadPreview(mediaName: "sheet.pdf", data: pdfData, maxPixelSize: 1024)
+        let preview = try XCTUnwrap(loaded)
         XCTAssertGreaterThan(preview.size.width, 0)
         XCTAssertGreaterThan(preview.size.height, 0)
         XCTAssertNotNil(cache.cachedPreview(mediaName: "sheet.pdf", data: pdfData, maxPixelSize: 1024))
