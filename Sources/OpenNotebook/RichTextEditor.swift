@@ -262,8 +262,6 @@ struct RichTextEditor: NSViewRepresentable {
         container.lineFragmentPadding = 0
         container.widthTracksTextView = false
         container.heightTracksTextView = false
-        container.widthTracksTextView = false
-        container.heightTracksTextView = false
         let manager = NSLayoutManager(); manager.addTextContainer(container)
         let storage = NSTextStorage(); storage.addLayoutManager(manager)
         let view = CanvasTextView(frame: .zero, textContainer: container)
@@ -309,18 +307,32 @@ struct RichTextEditor: NSViewRepresentable {
         view.isSelectable = editing
         if !editing { view.endEditingAppearance() }
         if selected {
-            DispatchQueue.main.async { tools.select(view) }
+            DispatchQueue.main.async { [weak view] in
+                guard let view, !view.isUndoDetached else { return }
+                tools.select(view)
+            }
         } else {
-            DispatchQueue.main.async { tools.deselect(view) }
+            DispatchQueue.main.async { [weak view] in
+                guard let view else { return }
+                tools.deselect(view)
+            }
         }
         if beganEditing {
-            DispatchQueue.main.async { if view.editorMode { view.window?.makeFirstResponder(view) } }
+            DispatchQueue.main.async { [weak view] in
+                guard let view, !view.isUndoDetached, view.editorMode else { return }
+                view.window?.makeFirstResponder(view)
+            }
         }
-        let height = RichTextCodec.height(value, width: width)
-        if abs(height - context.coordinator.lastHeight) > 0.5 {
-            context.coordinator.lastHeight = height
-            DispatchQueue.main.async {
-                context.coordinator.publishHeight(view, value: value, width: width, height: height)
+        if context.coordinator.lastMeasuredValue != value || abs(context.coordinator.lastMeasuredWidth - width) > 0.5 {
+            let height = RichTextCodec.height(value, width: width)
+            context.coordinator.lastMeasuredValue = value
+            context.coordinator.lastMeasuredWidth = width
+            if abs(height - context.coordinator.lastHeight) > 0.5 {
+                context.coordinator.lastHeight = height
+                DispatchQueue.main.async { [weak view] in
+                    guard let view, !view.isUndoDetached else { return }
+                    context.coordinator.publishHeight(view, value: value, width: width, height: height)
+                }
             }
         }
     }
@@ -338,6 +350,8 @@ struct RichTextEditor: NSViewRepresentable {
         var parent: RichTextEditor
         var lastValue: RichTextContent?
         var lastHeight: Double = -1
+        var lastMeasuredValue: RichTextContent?
+        var lastMeasuredWidth: Double = -1
         private var committing = false
         init(_ parent: RichTextEditor) { self.parent = parent }
 
@@ -363,6 +377,8 @@ struct RichTextEditor: NSViewRepresentable {
                 view.typingAttributes = typing
             }
             let height = RichTextCodec.height(value, width: parent.width)
+            lastMeasuredValue = value
+            lastMeasuredWidth = parent.width
             if value != lastValue || abs(height - lastHeight) > 0.5 {
                 lastValue = value; lastHeight = height
                 parent.onChange(value, height)
