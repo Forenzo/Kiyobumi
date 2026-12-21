@@ -236,52 +236,45 @@ struct PageEditorView: View {
     private var toolbar: some View {
         HStack(spacing: 0) {
           ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 ToolbarBox { toolPicker }
                 ToolbarBox {
                     if tool == .pen || tool == .highlighter { inkControls } else { fontControls }
                 }
                 ToolbarBox {
-                    HStack(spacing: 10) {
-                        insertMenu.frame(width: 30, height: 34)
+                    HStack(spacing: 8) {
+                        insertMenu.frame(width: 28, height: 34)
                         Divider().frame(height: 26)
-                        arrangeMenu.frame(width: 30, height: 34)
-                        Divider().frame(height: 26)
-                        paperMenu.frame(width: 30, height: 34)
+                        paperMenu.frame(width: 28, height: 34)
                     }
                 }
                 ToolbarBox { historyControls }
-                ToolbarBox {
-                    Button {
-                        showingFindReplace.toggle()
-                        if !showingFindReplace { findMatchIndex = 0 }
-                    } label: {
-                        Image(systemName: "magnifyingglass").frame(width: 30, height: 34)
-                    }
-                    .tint(showingFindReplace ? .accentColor : .primary)
-                    .help("Find and replace on this page (⌘F)")
-                    .keyboardShortcut("f", modifiers: .command)
-                }
                 ToolbarBox { printMenu }
                 ToolbarBox { zoomControls }
-                ToolbarBox {
-                    Button(action: onImport) { Image(systemName: "square.and.arrow.down").frame(width: 30, height: 34) }
-                        .disabled(importBusy).help(importBusy ? "Importing OneNote…" : "Import OneNote…")
-                        .accessibilityLabel("Import OneNote")
-                }
+                ToolbarBox { moreToolsMenu }
             }
             .buttonStyle(.borderless)
             .controlSize(.regular)
             .font(.system(size: 16))
             .frame(height: 44)
-            .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 8)
+            .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 8)
           }
           ToolbarBox { saveControls }
               .buttonStyle(.borderless).controlSize(.regular).font(.system(size: 16))
-              .padding(.trailing, 10)
+              .padding(.leading, 6).padding(.trailing, 10)
         }
         .frame(height: 60)
         .background(RetroThemeBackground())
+        .background {
+            Button("") {
+                showingFindReplace.toggle()
+                if !showingFindReplace { findMatchIndex = 0 }
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
         .simultaneousGesture(TapGesture().onEnded { endSubheaderEditing() })
     }
 
@@ -349,7 +342,7 @@ struct PageEditorView: View {
         Button { tool = choice } label: {
             Image(systemName: symbol)
                 .font(.system(size: 18))
-                .frame(width: 34, height: 34)
+                .frame(width: 32, height: 34)
                 .background(RoundedRectangle(cornerRadius: 4)
                     .fill(tool == choice ? Color.accentColor.opacity(0.18) : Color.clear))
                 .foregroundStyle(tool == choice ? Color.accentColor : Color.primary)
@@ -360,36 +353,36 @@ struct PageEditorView: View {
     }
 
     private var fontControls: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             Menu {
                 ForEach(NSFontManager.shared.availableFontFamilies.sorted(), id: \.self) { name in
                     Button(name) { textTools.apply { $0.fontName = name } }
                 }
-            } label: { Text(textTools.format.fontName).lineLimit(1).frame(width: 132, alignment: .leading) }
+            } label: { Text(textTools.format.fontName).lineLimit(1).frame(width: 108, alignment: .leading) }
             .help("Font family for new boxes or selected text")
             Picker("Font size", selection: Binding(get: { textTools.format.fontSize }, set: { size in
                 textTools.apply { $0.fontSize = size }
             })) {
                 ForEach(fontSizes, id: \.self) { size in Text(String(format: "%g", size)).tag(size) }
-            }.labelsHidden().frame(width: 72)
+            }.labelsHidden().frame(width: 58)
             Button(action: { let value = !textTools.format.bold; textTools.apply { $0.bold = value } }) {
-                Image(systemName: "bold").frame(width: 28, height: 34)
+                Image(systemName: "bold").frame(width: 25, height: 34)
             }.tint(textTools.format.bold ? .accentColor : .primary).help("Bold")
             Button(action: { let value = !textTools.format.italic; textTools.apply { $0.italic = value } }) {
-                Image(systemName: "italic").frame(width: 28, height: 34)
+                Image(systemName: "italic").frame(width: 25, height: 34)
             }.tint(textTools.format.italic ? .accentColor : .primary).help("Italic")
             Button(action: { let value = !textTools.format.underline; textTools.apply { $0.underline = value } }) {
-                Image(systemName: "underline").frame(width: 28, height: 34)
+                Image(systemName: "underline").frame(width: 25, height: 34)
             }.tint(textTools.format.underline ? .accentColor : .primary).help("Underline")
             ColorPicker("Text color", selection: Binding(get: { Color(hex: textTools.format.colorHex) }, set: { color in
                 textTools.apply { $0.colorHex = color.hex }
-            }), supportsOpacity: false).labelsHidden().frame(width: 32)
+            }), supportsOpacity: false).labelsHidden().frame(width: 30)
             HStack(spacing: 0) {
                 Button {
                     let color: String? = textTools.format.highlightHex == nil ? highlightColor : nil
                     textTools.apply { $0.highlightHex = color }
                 } label: {
-                    Image(systemName: "highlighter").frame(width: 28, height: 34)
+                    Image(systemName: "highlighter").frame(width: 25, height: 34)
                         .background(Color(hex: textTools.format.highlightHex ?? highlightColor)
                             .opacity(textTools.format.highlightHex == nil ? 0.25 : 1))
                 }.help("Apply or remove text highlight").accessibilityLabel("Toggle text highlight")
@@ -400,16 +393,9 @@ struct PageEditorView: View {
                     Button("Blue") { chooseHighlight("#B3E5FC") }
                     Divider()
                     Button("Remove highlight") { textTools.apply { $0.highlightHex = nil } }
-                } label: { Image(systemName: "chevron.down").font(.system(size: 10)).frame(width: 16, height: 34) }
+                } label: { Image(systemName: "chevron.down").font(.system(size: 10)).frame(width: 14, height: 34) }
                 .menuIndicator(.hidden).help("Highlight colour").accessibilityLabel("Highlight colour")
             }
-            Button { textTools.toggleFormatPainter() } label: {
-                Image(systemName: "paintbrush").frame(width: 28, height: 34)
-                    .background(RoundedRectangle(cornerRadius: 4)
-                        .fill(textTools.isFormatPainterActive ? Color.accentColor.opacity(0.2) : Color.clear))
-            }
-            .tint(textTools.isFormatPainterActive ? .accentColor : .primary)
-            .help(textTools.isFormatPainterActive ? "Format painter active: click a text box or table cell to apply" : "Format painter: copy current style and apply to next text box or cell")
             Menu {
                 Button("• Bullets") { textTools.list("• ") }
                 Button("1. Numbered list") { textTools.list("number") }
@@ -419,7 +405,7 @@ struct PageEditorView: View {
                 Button("✕ Crosses") { textTools.list("✕ ") }
                 Divider()
                 Button("Remove list markers") { textTools.list("") }
-            } label: { Image(systemName: "list.bullet").frame(width: 28, height: 34) }
+            } label: { Image(systemName: "list.bullet").frame(width: 25, height: 34) }
             .disabled(!textTools.hasText).help("List markers; Return continues a list")
         }
     }
@@ -489,52 +475,50 @@ struct PageEditorView: View {
         }
     }
 
-    private var arrangeMenu: some View {
+    @ViewBuilder
+    private var arrangeMenuItems: some View {
         let sel = activeSelectionIDs
-        return Menu {
-            Button("Duplicate Selection") { duplicateSelection() }
-                .disabled(sel.isEmpty)
+        Button("Duplicate Selection") { duplicateSelection() }
+            .disabled(sel.isEmpty)
+        Divider()
+        Button("Group Selected Objects") { groupSelection() }
+            .disabled(sel.count < 2)
+        Button("Ungroup") { ungroupSelection() }
+            .disabled(!CanvasOperations.hasGroupedElement(sel, in: page.elements))
+        Divider()
+        Menu("Align Objects") {
+            Button("Align Left") { alignSelection(.left) }
+            Button("Align Center") { alignSelection(.centerHorizontal) }
+            Button("Align Right") { alignSelection(.right) }
             Divider()
-            Button("Group Selected Objects") { groupSelection() }
-                .disabled(sel.count < 2)
-            Button("Ungroup") { ungroupSelection() }
-                .disabled(!CanvasOperations.hasGroupedElement(sel, in: page.elements))
+            Button("Align Top") { alignSelection(.top) }
+            Button("Align Middle") { alignSelection(.centerVertical) }
+            Button("Align Bottom") { alignSelection(.bottom) }
+        }.disabled(sel.count < 2)
+        Menu("Layer Order") {
+            Button("Bring to Front") { reorderSelection(.bringToFront) }
+            Button("Bring Forward") { reorderSelection(.bringForward) }
+            Button("Send Backward") { reorderSelection(.sendBackward) }
+            Button("Send to Back") { reorderSelection(.sendToBack) }
+        }.disabled(sel.isEmpty || page.elements.count < 2)
+        if let img = selectedImageElement {
             Divider()
-            Menu("Align Objects") {
-                Button("Align Left") { alignSelection(.left) }
-                Button("Align Center") { alignSelection(.centerHorizontal) }
-                Button("Align Right") { alignSelection(.right) }
-                Divider()
-                Button("Align Top") { alignSelection(.top) }
-                Button("Align Middle") { alignSelection(.centerVertical) }
-                Button("Align Bottom") { alignSelection(.bottom) }
-            }.disabled(sel.count < 2)
-            Menu("Layer Order") {
-                Button("Bring to Front") { reorderSelection(.bringToFront) }
-                Button("Bring Forward") { reorderSelection(.bringForward) }
-                Button("Send Backward") { reorderSelection(.sendBackward) }
-                Button("Send to Back") { reorderSelection(.sendToBack) }
-            }.disabled(sel.isEmpty || page.elements.count < 2)
-            if let img = selectedImageElement {
-                Divider()
-                Menu("Image") {
-                    Button("Rotate 90° Left") { rotateSelectedImage(img.id, delta: -90) }
-                    Button("Rotate 90° Right") { rotateSelectedImage(img.id, delta: 90) }
-                    Button("Crop & Rotate…") { finishEditing(); croppingElementID = img.id }
-                    if img.imageCrop != nil || (img.imageRotation ?? 0) != 0 {
-                        Divider()
-                        Button("Reset Crop & Rotation") { resetImageTransform(img.id) }
-                    }
+            Menu("Image") {
+                Button("Rotate 90° Left") { rotateSelectedImage(img.id, delta: -90) }
+                Button("Rotate 90° Right") { rotateSelectedImage(img.id, delta: 90) }
+                Button("Crop & Rotate…") { finishEditing(); croppingElementID = img.id }
+                if img.imageCrop != nil || (img.imageRotation ?? 0) != 0 {
+                    Divider()
+                    Button("Reset Crop & Rotation") { resetImageTransform(img.id) }
                 }
             }
-            if let note = selectedCollapsibleElement {
-                Divider()
-                Button(note.isCollapsed == true ? "Expand Note" : "Collapse Note") {
-                    toggleSelectedCollapse(note.id)
-                }
+        }
+        if let note = selectedCollapsibleElement {
+            Divider()
+            Button(note.isCollapsed == true ? "Expand Note" : "Collapse Note") {
+                toggleSelectedCollapse(note.id)
             }
-        } label: { Image(systemName: "square.on.square") }
-        .help("Arrange, group, duplicate, align, order, crop and collapse objects")
+        }
     }
 
     private var paperMenu: some View {
@@ -557,24 +541,53 @@ struct PageEditorView: View {
         } label: { Image(systemName: "slider.horizontal.3") }.help("Paper and box size")
     }
 
+    private var moreToolsMenu: some View {
+        let isActive = textTools.isFormatPainterActive || showingFindReplace
+        return Menu {
+            Button {
+                showingFindReplace.toggle()
+                if !showingFindReplace { findMatchIndex = 0 }
+            } label: {
+                Label(showingFindReplace ? "Hide Find & Replace" : "Find & Replace… (⌘F)", systemImage: "magnifyingglass")
+            }
+            Button { textTools.toggleFormatPainter() } label: {
+                Label(textTools.isFormatPainterActive ? "✓ Format Painter (Active)" : "Format Painter", systemImage: "paintbrush")
+            }
+            Divider()
+            Menu("Arrange") { arrangeMenuItems }
+            Divider()
+            Button(action: onImport) {
+                Label(importBusy ? "Importing OneNote…" : "Import OneNote…", systemImage: "square.and.arrow.down")
+            }
+            .disabled(importBusy)
+        } label: {
+            Image(systemName: "ellipsis")
+                .frame(width: 26, height: 34)
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+        }
+        .menuIndicator(.hidden)
+        .help("Find & replace, format painter, arrange objects and OneNote import")
+        .accessibilityLabel("More editing tools")
+    }
+
     private var historyControls: some View {
-        HStack(spacing: 10) {
-            Button { finishEditing(); undo() } label: { Image(systemName: "arrow.uturn.backward").frame(width: 28, height: 34) }
+        HStack(spacing: 6) {
+            Button { finishEditing(); undo() } label: { Image(systemName: "arrow.uturn.backward").frame(width: 26, height: 34) }
                 .disabled(undoPages.isEmpty && actionStart == nil).help("Undo page action")
-            Button { finishEditing(); redo() } label: { Image(systemName: "arrow.uturn.forward").frame(width: 28, height: 34) }
+            Button { finishEditing(); redo() } label: { Image(systemName: "arrow.uturn.forward").frame(width: 26, height: 34) }
                 .disabled(redoPages.isEmpty).help("Redo page action")
-            Button(action: deleteSelection) { Image(systemName: "trash").frame(width: 28, height: 34) }.disabled(activeSelectionIDs.isEmpty).help("Delete selected element(s)")
+            Button(action: deleteSelection) { Image(systemName: "trash").frame(width: 26, height: 34) }.disabled(activeSelectionIDs.isEmpty).help("Delete selected element(s)")
         }
     }
 
     private var zoomControls: some View {
-        HStack(spacing: 10) {
-            Button { fitWidth.toggle() } label: { Image(systemName: "arrow.left.and.right").frame(width: 28, height: 34) }
+        HStack(spacing: 4) {
+            Button { fitWidth.toggle() } label: { Image(systemName: "arrow.left.and.right").frame(width: 26, height: 34) }
                 .help("Fit page width").tint(fitWidth ? .accentColor : .primary)
-            Button { fitWidth = false; zoom = PageZoom.clamped(zoom - 0.1) } label: { Image(systemName: "minus.magnifyingglass").frame(width: 28, height: 34) }
+            Button { fitWidth = false; zoom = PageZoom.clamped(zoom - 0.1) } label: { Image(systemName: "minus.magnifyingglass").frame(width: 26, height: 34) }
             Button(fitWidth ? "Fit" : "\(Int((zoom * 100).rounded()))%") { fitWidth = false; zoom = 1 }
-                .font(.system(size: 14)).monospacedDigit().frame(minWidth: 42, minHeight: 34).help("Actual size")
-            Button { fitWidth = false; zoom = PageZoom.clamped(zoom + 0.1) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 28, height: 34) }
+                .font(.system(size: 13)).monospacedDigit().frame(minWidth: 38, minHeight: 34).help("Actual size")
+            Button { fitWidth = false; zoom = PageZoom.clamped(zoom + 0.1) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 26, height: 34) }
         }
     }
 

@@ -114,7 +114,9 @@ jobs:
           ### Interface Restoration (macOS 26 SDK)
           - Built on \`macos-26\` (Apple Silicon, \`arm64\`) and \`macos-26-intel\` (Intel, \`x86_64\`) instead of \`macos-15\` / \`macos-15-intel\` (SDK 15.5, Swift 6.1.2).
           - Restores full-height sidebars extending into the title bar, rounded sidebar toggle, capsule-shaped live word counter, rounded color well, soft toolbar group borders, and \`toolbar(removing: .title)\` (which requires Swift 6.2+).
-          - Moved the page sort menu to the bottom bar alongside **New page** and **Subpage** so the page list starts directly beneath the word counter capsule.
+          - Restores the clean October left sidebar (sections directly beneath **Search this notebook** and native rounded **+ Section** capsule button), moving Favorites, Section Groups, Sort Pages, Backups, and Recently Deleted into a subtle trailing **⋯** menu and context menus.
+          - Restores the single-line **New page** and **Subpage** footer in the page sidebar without wrapping.
+          - Restores the October editing toolbar order (**Tools**, **Font**, **Insert | Paper**, **Undo/Redo/Trash**, **Print**, **Zoom**) with compact spacing and a trailing **⋯** tools menu (Format Painter, Find & Replace \`⌘F\`, Arrange, and Import OneNote) so controls no longer clip behind **Save**.
           - Retains \`MACOSX_DEPLOYMENT_TARGET=13.0\` for macOS 13+ compatibility.
 
           ### Highlights in 0.8.0

@@ -53,7 +53,7 @@ struct NotebookRootView: View {
                 .background(sidebarBackground(pages: false))
                 .accentColor(sidebarAccent)
                 .tint(sidebarAccent)
-                .navigationSplitViewColumnWidth(min: 170, ideal: 215, max: 320)
+                .navigationSplitViewColumnWidth(min: 170, ideal: 205, max: 320)
         } content: {
             pageList
                 .background(sidebarBackground(pages: true))
@@ -62,7 +62,7 @@ struct NotebookRootView: View {
                 .background(GeometryReader { geometry in
                     Color.clear.preference(key: PageColumnWidthKey.self, value: geometry.size.width)
                 })
-                .navigationSplitViewColumnWidth(min: 180, ideal: 190, max: 360)
+                .navigationSplitViewColumnWidth(min: 180, ideal: 180, max: 360)
         } detail: { detail }
         .frame(minWidth: 820, minHeight: 520)
         .navigationTitle("")
@@ -259,34 +259,6 @@ struct NotebookRootView: View {
             NotebookCollectionList(currentURL: fileURL)
             Divider()
             TextField("Search this notebook", text: $query).textFieldStyle(.roundedBorder).padding(.horizontal, 10)
-            HStack(spacing: 6) {
-                Button {
-                    showingFavoritesOnly.toggle()
-                    if showingFavoritesOnly { query = "" }
-                } label: {
-                    Label("Favorites (\(favoriteSearchResults.count))", systemImage: showingFavoritesOnly ? "star.fill" : "star")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(showingFavoritesOnly ? Color.orange : Color.secondary)
-                Spacer()
-                Button { showingBackups = true } label: {
-                    Image(systemName: "clock.arrow.circlepath")
-                }
-                .buttonStyle(.borderless)
-                .help("Backups & Page History")
-                Button { showingTrash = true } label: {
-                    HStack(spacing: 2) {
-                        Image(systemName: cachedTrash.isEmpty ? "trash" : "trash.fill")
-                        if !cachedTrash.isEmpty {
-                            Text("\(cachedTrash.totalCount)").font(.caption2).monospacedDigit()
-                        }
-                    }
-                }
-                .buttonStyle(.borderless)
-                .help("Recently Deleted (\(cachedTrash.totalCount))")
-            }
-            .padding(.horizontal, 10)
 
             List(selection: $selectedSectionID) {
                 ForEach(ungroupedSections) { section in
@@ -339,18 +311,55 @@ struct NotebookRootView: View {
             }.listStyle(.sidebar)
                 .scrollContentBackground(appearance.theme == .classic ? .automatic : .hidden)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button(action: addSection) { Label("Section", systemImage: "plus") }
-                Button {
-                    editingGroupID = nil
-                    groupNameInput = "Section Group"
-                    showingGroupEditor = true
-                } label: { Label("Group", systemImage: "folder.badge.plus") }
                 Spacer()
                 if importBusy { ProgressView().controlSize(.small) }
+                Menu {
+                    Button {
+                        showingFavoritesOnly.toggle()
+                        if showingFavoritesOnly { query = "" }
+                    } label: {
+                        let label = "Favorites (\(favoriteSearchResults.count))"
+                        Label(showingFavoritesOnly ? "✓ \(label)" : label,
+                              systemImage: showingFavoritesOnly ? "star.fill" : "star")
+                    }
+                    Button {
+                        editingGroupID = nil
+                        groupNameInput = "Section Group"
+                        showingGroupEditor = true
+                    } label: {
+                        Label("New Section Group…", systemImage: "folder.badge.plus")
+                    }
+                    if let section = selectedSection {
+                        let currentSort = cachedOrg.sortOrder(for: section.id)
+                        Menu("Sort Pages") {
+                            ForEach(PageSortOrder.allCases, id: \.self) { order in
+                                Button(order == currentSort ? "✓ \(order.displayName)" : order.displayName) {
+                                    updateOrganization { $0.setSortOrder(order, for: section.id) }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button { showingBackups = true } label: {
+                        Label("Backups & Page History…", systemImage: "clock.arrow.circlepath")
+                    }
+                    Button { showingTrash = true } label: {
+                        let title = cachedTrash.isEmpty ? "Recently Deleted" : "Recently Deleted (\(cachedTrash.totalCount))"
+                        Label(title, systemImage: cachedTrash.isEmpty ? "trash" : "trash.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 13))
+                        .foregroundStyle(showingFavoritesOnly ? Color.orange : Color.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .help("Notebook organization, favorites, backups and recently deleted")
+                .accessibilityLabel("Notebook organization options")
             }
-            .font(.system(size: 12))
-            .buttonStyle(.borderless)
             .padding(10)
         }.padding(.top, 8)
     }
@@ -370,6 +379,14 @@ struct NotebookRootView: View {
             Menu("Section color") {
                 ForEach(SectionTabColor.palette) { choice in
                     Button(choice.name) { setSectionColor(section.id, choice.hex) }
+                }
+            }
+            Menu("Sort Pages") {
+                let currentSort = cachedOrg.sortOrder(for: section.id)
+                ForEach(PageSortOrder.allCases, id: \.self) { order in
+                    Button(order == currentSort ? "✓ \(order.displayName)" : order.displayName) {
+                        updateOrganization { $0.setSortOrder(order, for: section.id) }
+                    }
                 }
             }
             Menu("Section Group") {
@@ -496,6 +513,13 @@ struct NotebookRootView: View {
                                 Button("Outdent") { notebook.pages[pageID]?.level = max(0, page.level - 1) }
                                 Divider()
                                 Button("Page History…") { selectedPageID = pageID; showingBackups = true }
+                                Menu("Sort Pages") {
+                                    ForEach(PageSortOrder.allCases, id: \.self) { order in
+                                        Button(order == currentSort ? "✓ \(order.displayName)" : order.displayName) {
+                                            updateOrganization { $0.setSortOrder(order, for: section.id) }
+                                        }
+                                    }
+                                }
                                 Button("Delete Page", role: .destructive) { deletePage(pageID) }
                             }
                         }
@@ -503,25 +527,11 @@ struct NotebookRootView: View {
                 }
                 .scrollContentBackground(appearance.theme == .classic ? .automatic : .hidden)
                 HStack(spacing: 8) {
-                    Button(action: addPage) { Label("New page", systemImage: "doc.badge.plus") }
-                    Button(action: addSubpage) { Label("Subpage", systemImage: "arrow.turn.down.right") }
+                    Button(action: addPage) { Label("New page", systemImage: "doc.badge.plus").lineLimit(1).fixedSize(horizontal: true, vertical: false) }
+                    Button(action: addSubpage) { Label("Subpage", systemImage: "arrow.turn.down.right").lineLimit(1).fixedSize(horizontal: true, vertical: false) }
                         .disabled(!canAddSubpage)
                         .help("New subpage beneath the selected page (up to two indent levels)")
                         .accessibilityLabel("New subpage")
-                    Spacer(minLength: 4)
-                    Menu {
-                        ForEach(PageSortOrder.allCases, id: \.self) { order in
-                            Button(order == currentSort ? "✓ \(order.displayName)" : order.displayName) {
-                                updateOrganization { $0.setSortOrder(order, for: section.id) }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down").font(.caption)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .help("Sort pages (\(currentSort.displayName))")
-                    .accessibilityLabel("Sort pages")
                 }.font(.system(size: 12)).buttonStyle(.borderless).controlSize(.small)
                  .padding(.horizontal, 6).padding(.vertical, 10)
             }
