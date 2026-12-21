@@ -181,6 +181,14 @@ private final class NotebookPrintSheet: NSView {
         case .richText(let value): drawText(value, rect: rect)
         case .image(let name):
             guard let data = media[name]?.regularFileContents else { return }
+            let rotation = element.imageRotation ?? 0
+            context.saveGState()
+            if rotation != 0 {
+                let cx = rect.midX, cy = rect.midY
+                context.translateBy(x: cx, y: cy)
+                context.rotate(by: CGFloat(rotation) * .pi / 180)
+                context.translateBy(x: -cx, y: -cy)
+            }
             if name.lowercased().hasSuffix(".pdf"), let provider = CGDataProvider(data: data as CFData),
                let pdf = CGPDFDocument(provider), let page = pdf.page(at: 1) {
                 context.saveGState()
@@ -188,24 +196,91 @@ private final class NotebookPrintSheet: NSView {
                 context.concatenate(page.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: rect.size), rotate: 0, preserveAspectRatio: true))
                 context.drawPDFPage(page); context.restoreGState()
             } else if let image = NSImage(data: data) {
-                let ratio = min(rect.width / max(1, image.size.width), rect.height / max(1, image.size.height))
-                let size = NSSize(width: image.size.width * ratio, height: image.size.height * ratio)
-                image.draw(in: NSRect(origin: rect.origin, size: size), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                let sourceSize = image.size
+                let crop = element.imageCrop
+                let sourceRect: NSRect
+                if let crop, !crop.isFullFrame {
+                    sourceRect = NSRect(
+                        x: crop.x * sourceSize.width,
+                        y: (1.0 - crop.y - crop.height) * sourceSize.height,
+                        width: crop.width * sourceSize.width,
+                        height: crop.height * sourceSize.height
+                    )
+                } else {
+                    sourceRect = NSRect(origin: .zero, size: sourceSize)
+                }
+                let ratio = min(rect.width / max(1, sourceRect.width), rect.height / max(1, sourceRect.height))
+                let size = NSSize(width: sourceRect.width * ratio, height: sourceRect.height * ratio)
+                image.draw(in: NSRect(origin: rect.origin, size: size), from: sourceRect, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             }
+            context.restoreGState()
         case .table(let rows):
             let widths = ElementLayout.columns(rows, width: rect.width, saved: element.tableColumnWidths)
-            let heights = ElementLayout.rows(rows, columns: widths, minimum: 0)
-            var y = rect.minY
-            for (r, row) in rows.enumerated() {
-                var x = rect.minX
-                for (c, cell) in row.enumerated() {
-                    let cellRect = NSRect(x: x, y: y, width: widths[c], height: heights[r])
-                    if let color = element.tableCellColors?["\(r):\(c)"] { NSColor(Color(hex: color)).setFill(); cellRect.fill() }
-                    NSColor.gray.setStroke(); let border = NSBezierPath(rect: cellRect); border.lineWidth = 1; border.stroke()
-                    ElementLayout.cell(cell).draw(with: cellRect.insetBy(dx: ElementLayout.cellHorizontalPadding, dy: ElementLayout.cellVerticalPadding), options: [.usesLineFragmentOrigin, .usesFontLeading])
-                    x += widths[c]
+            let heights = ElementLayout.rows(for: element, columns: widths, minimum: 0)
+            let style = TableOperations.effectiveStyle(for: element)
+            var rowY: [Double] = []
+            var accY = Double(rect.minY)
+            for h in heights { rowY.append(accY); accY += h }
+            var colX: [Double] = []
+            var accX = Double(rect.minX)
+            for w in widths { colX.append(accX); accX += w }
+            let borderColor = NSColor(Color(hex: style.borderColorHex))
+            for r in rows.indices {
+                for c in rows[r].indices {
+                    if TableOperations.isCoveredByMerge(in: element, row: r, column: c) { continue }
+                    let region = TableOperations.mergedRegion(in: element, at: r, column: c)
+                    let rSpan = region?.rowSpan ?? 1
+                    let cSpan = region?.colSpan ?? 1
+                    let w = (c..<min(widths.count, c + cSpan)).reduce(0.0) { $0 + widths[$1] }
+                    let h = (r..<min(heights.count, r + rSpan)).reduce(0.0) { $0 + heights[$1] }
+                    let cellRect = NSRect(x: colX[c], y: rowY[r], width: w, height: h)
+                    if let color = TableOperations.effectiveCellBackground(in: element, row: r, column: c) {
+                        NSColor(Color(hex: color)).setFill()
+                        cellRect.fill()
+                    }
+                    if style.borderWidth > 0 {
+                        borderColor.setStroke()
+                        let path = NSBezierPath()
+                        path.lineWidth = CGFloat(style.borderWidth)
+                        if style.showHorizontalBorders {
+                            if r > 0 {
+                                path.move(to: NSPoint(x: cellRect.minX, y: cellRect.minY))
+                                path.line(to: NSPoint(x: cellRect.maxX, y: cellRect.minY))
+                            }
+                            if r + rSpan < rows.count {
+                                path.move(to: NSPoint(x: cellRect.minX, y: cellRect.maxY))
+                                path.line(to: NSPoint(x: cellRect.maxX, y: cellRect.maxY))
+                            }
+                        }
+                        if style.showVerticalBorders {
+                            if c > 0 {
+                                path.move(to: NSPoint(x: cellRect.minX, y: cellRect.minY))
+                                path.line(to: NSPoint(x: cellRect.minX, y: cellRect.maxY))
+                            }
+                            if c + cSpan < widths.count {
+                                path.move(to: NSPoint(x: cellRect.maxX, y: cellRect.minY))
+                                path.line(to: NSPoint(x: cellRect.maxX, y: cellRect.maxY))
+                            }
+                        }
+                        path.stroke()
+                    }
+                    let rich = TableOperations.richText(for: element, row: r, column: c)
+                    let attr = NSMutableAttributedString(attributedString: RichTextCodec.attributed(rich))
+                    let alignment = TableOperations.alignment(in: element, row: r, column: c)
+                    if alignment != .left && attr.length > 0 {
+                        let para = NSMutableParagraphStyle()
+                        para.alignment = alignment.nsAlignment
+                        attr.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: attr.length))
+                    }
+                    attr.draw(with: cellRect.insetBy(dx: ElementLayout.cellHorizontalPadding, dy: ElementLayout.cellVerticalPadding), options: [.usesLineFragmentOrigin, .usesFontLeading])
                 }
-                y += heights[r]
+            }
+            if style.showOuterBorder && style.borderWidth > 0 {
+                let outer = NSRect(x: rect.minX, y: rect.minY, width: widths.reduce(0, +), height: heights.reduce(0, +))
+                borderColor.setStroke()
+                let border = NSBezierPath(rect: outer)
+                border.lineWidth = CGFloat(style.borderWidth)
+                border.stroke()
             }
         case .attachment(_, let name): text("Attachment: " + name, size: 13).draw(in: rect)
         case .ink: break

@@ -563,7 +563,8 @@ struct PageEditorView: View {
                             onRequestEditing: {
                                 tool = .select
                                 selectedElementID = element.id; editingTextID = element.id
-                            }, mediaLookup: { imageData(for: $0) }, saveEmbeddedAttachment: exportAttachment)
+                            }, mediaLookup: { imageData(for: $0) }, saveEmbeddedAttachment: exportAttachment,
+                            onCheckpointUndo: { checkpointUndo() })
                     .allowsHitTesting(tool == .select || (tool == .text && element.isText))
                     .offset(x: element.frame.x, y: element.frame.y)
                     .id(element.id)
@@ -597,9 +598,9 @@ struct PageEditorView: View {
             guard let id = editingTextID else { return }
             let frame = frameOf(id)
             let rect = CGRect(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
-            if let element = page.elements.first(where: { $0.id == id }), isTable(element) {
+            if let element = page.elements.first(where: { $0.id == id }), isTable(element) || element.flowBlocks != nil {
                 // The floating table controls belong to the editor, outside its bounds.
-                let controls = CGRect(x: frame.x, y: frame.y - 40, width: max(frame.width, 400), height: 40)
+                let controls = CGRect(x: frame.x, y: frame.y - 44, width: max(frame.width, 620), height: 44)
                 if controls.contains(value.location) { return }
             }
             if !rect.contains(value.location) { finishEditing() }
@@ -1140,6 +1141,14 @@ struct PageEditorView: View {
     }
     private func beginAction() {
         if actionStart == nil { actionStart = page }
+    }
+    private func checkpointUndo() {
+        if let start = actionStart, start != page {
+            undoPages.append(start)
+            if undoPages.count > 100 { undoPages.removeFirst() }
+            redoPages.removeAll()
+        }
+        actionStart = page
     }
     private func endAction() {
         if let start = actionStart, start != page {

@@ -97,21 +97,148 @@ enum CellShading {
 }
 
 @MainActor
+enum TableContextAction {
+    case insertRowAbove, insertRowBelow
+    case insertColumnBefore, insertColumnAfter
+    case duplicateRows, duplicateColumns
+    case moveRowUp, moveRowDown
+    case moveColumnLeft, moveColumnRight
+    case deleteRows, deleteColumns
+    case align(CellTextAlignment)
+    case mergeCells, unmergeCells
+    case copySelection, pasteSelection
+    case stylePreset(TableStylePreset)
+}
+
+@MainActor
 final class ShadedCellTextView: UndoSafeTextView {
     var onColor: ((String?) -> Void)?
+    var onTableAction: ((TableContextAction) -> Void)?
+    var onFocusCell: ((Bool) -> Void)? // true = shift held (extend selection)
+    var onCopyRange: (() -> Bool)?
+    var onPasteRange: (() -> Bool)?
+    var canMergeCells: (() -> Bool)?
+    var canUnmergeCells: (() -> Bool)?
+
+    override func mouseDown(with event: NSEvent) {
+        let shiftHeld = event.modifierFlags.contains(.shift)
+        onFocusCell?(shiftHeld)
+        if shiftHeld {
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func copy(_ sender: Any?) {
+        if onCopyRange?() == true { return }
+        super.copy(sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if onPasteRange?() == true { return }
+        super.paste(sender)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
+        menu.addItem(.separator())
+
+        let rowMenu = NSMenu(title: "Row")
+        addActionItem(to: rowMenu, title: "Insert Row Above", tag: 1)
+        addActionItem(to: rowMenu, title: "Insert Row Below", tag: 2)
+        addActionItem(to: rowMenu, title: "Duplicate Row", tag: 5)
+        addActionItem(to: rowMenu, title: "Move Row Up", tag: 7)
+        addActionItem(to: rowMenu, title: "Move Row Down", tag: 8)
+        rowMenu.addItem(.separator())
+        addActionItem(to: rowMenu, title: "Delete Row", tag: 11)
+        let rowRoot = NSMenuItem(title: "Row", action: nil, keyEquivalent: "")
+        rowRoot.submenu = rowMenu
+        menu.addItem(rowRoot)
+
+        let colMenu = NSMenu(title: "Column")
+        addActionItem(to: colMenu, title: "Insert Column Before", tag: 3)
+        addActionItem(to: colMenu, title: "Insert Column After", tag: 4)
+        addActionItem(to: colMenu, title: "Duplicate Column", tag: 6)
+        addActionItem(to: colMenu, title: "Move Column Left", tag: 9)
+        addActionItem(to: colMenu, title: "Move Column Right", tag: 10)
+        colMenu.addItem(.separator())
+        addActionItem(to: colMenu, title: "Delete Column", tag: 12)
+        let colRoot = NSMenuItem(title: "Column", action: nil, keyEquivalent: "")
+        colRoot.submenu = colMenu
+        menu.addItem(colRoot)
+
+        let alignMenu = NSMenu(title: "Cell Alignment")
+        addActionItem(to: alignMenu, title: "Align Left", tag: 20)
+        addActionItem(to: alignMenu, title: "Align Center", tag: 21)
+        addActionItem(to: alignMenu, title: "Align Right", tag: 22)
+        let alignRoot = NSMenuItem(title: "Cell Alignment", action: nil, keyEquivalent: "")
+        alignRoot.submenu = alignMenu
+        menu.addItem(alignRoot)
+
         let shading = NSMenu(title: "Cell shading")
         for (index, choice) in ([("None", "")] + CellShading.palette).enumerated() {
             let item = NSMenuItem(title: choice.0, action: #selector(setCellShading(_:)), keyEquivalent: "")
             item.target = self; item.tag = index; shading.addItem(item)
         }
-        menu.addItem(.separator())
-        let item = NSMenuItem(title: "Cell shading", action: nil, keyEquivalent: "")
-        item.submenu = shading; menu.addItem(item)
+        let shadingRoot = NSMenuItem(title: "Cell shading", action: nil, keyEquivalent: "")
+        shadingRoot.submenu = shading
+        menu.addItem(shadingRoot)
+
+        if canMergeCells?() == true {
+            addActionItem(to: menu, title: "Merge Selected Cells", tag: 30)
+        }
+        if canUnmergeCells?() == true {
+            addActionItem(to: menu, title: "Unmerge Cells", tag: 31)
+        }
+        addActionItem(to: menu, title: "Copy Cells (TSV)", tag: 32)
+        addActionItem(to: menu, title: "Paste Cells (TSV)", tag: 33)
+
+        let styleMenu = NSMenu(title: "Table Style")
+        for (idx, preset) in TableStylePreset.allCases.enumerated() {
+            addActionItem(to: styleMenu, title: preset.displayName, tag: 40 + idx)
+        }
+        let styleRoot = NSMenuItem(title: "Table Style", action: nil, keyEquivalent: "")
+        styleRoot.submenu = styleMenu
+        menu.addItem(styleRoot)
+
         return menu
     }
+
+    private func addActionItem(to menu: NSMenu, title: String, tag: Int) {
+        let item = NSMenuItem(title: title, action: #selector(runTableAction(_:)), keyEquivalent: "")
+        item.target = self
+        item.tag = tag
+        menu.addItem(item)
+    }
+
     @objc private func setCellShading(_ sender: NSMenuItem) {
         onColor?(sender.tag == 0 ? nil : CellShading.palette[sender.tag - 1].1)
+    }
+
+    @objc private func runTableAction(_ sender: NSMenuItem) {
+        switch sender.tag {
+        case 1: onTableAction?(.insertRowAbove)
+        case 2: onTableAction?(.insertRowBelow)
+        case 3: onTableAction?(.insertColumnBefore)
+        case 4: onTableAction?(.insertColumnAfter)
+        case 5: onTableAction?(.duplicateRows)
+        case 6: onTableAction?(.duplicateColumns)
+        case 7: onTableAction?(.moveRowUp)
+        case 8: onTableAction?(.moveRowDown)
+        case 9: onTableAction?(.moveColumnLeft)
+        case 10: onTableAction?(.moveColumnRight)
+        case 11: onTableAction?(.deleteRows)
+        case 12: onTableAction?(.deleteColumns)
+        case 20: onTableAction?(.align(.left))
+        case 21: onTableAction?(.align(.center))
+        case 22: onTableAction?(.align(.right))
+        case 30: onTableAction?(.mergeCells)
+        case 31: onTableAction?(.unmergeCells)
+        case 32: onTableAction?(.copySelection)
+        case 33: onTableAction?(.pasteSelection)
+        case 40..<(40 + TableStylePreset.allCases.count):
+            onTableAction?(.stylePreset(TableStylePreset.allCases[sender.tag - 40]))
+        default: break
+        }
     }
 }
