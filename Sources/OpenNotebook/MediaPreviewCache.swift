@@ -115,6 +115,12 @@ final class MediaPreviewCache: @unchecked Sendable {
         return cache.object(forKey: key as NSString)
     }
 
+    private func withInFlightLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
     func loadPreview(mediaName: String, data: Data, maxPixelSize: Int) async -> NSImage? {
         let bucket = Self.pixelBucket(for: CGFloat(maxPixelSize))
         let key = Self.cacheKey(mediaName: mediaName, data: data, maxPixelSize: bucket)
@@ -122,12 +128,10 @@ final class MediaPreviewCache: @unchecked Sendable {
             return hit
         }
 
-        let task: Task<SendableImage?, Never>
-        lock.lock()
-        if let existing = inFlight[key] {
-            task = existing
-            lock.unlock()
-        } else {
+        let task: Task<SendableImage?, Never> = withInFlightLock {
+            if let existing = inFlight[key] {
+                return existing
+            }
             let created = Task.detached(priority: .userInitiated) { [weak self] () -> SendableImage? in
                 let decoded = Self.decodePreview(mediaName: mediaName, data: data, maxPixelSize: bucket)
                 if let self, let image = decoded {
@@ -135,15 +139,14 @@ final class MediaPreviewCache: @unchecked Sendable {
                     self.cache.setObject(image, forKey: key as NSString, cost: cost)
                 }
                 if let self {
-                    self.lock.lock()
-                    self.inFlight.removeValue(forKey: key)
-                    self.lock.unlock()
+                    self.withInFlightLock {
+                        _ = self.inFlight.removeValue(forKey: key)
+                    }
                 }
                 return decoded.map(SendableImage.init)
             }
             inFlight[key] = created
-            task = created
-            lock.unlock()
+            return created
         }
         return await task.value?.image
     }

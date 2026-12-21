@@ -47,25 +47,25 @@ final class TextUndoTests: XCTestCase {
         window.isReleasedWhenClosed = false
         let survivor = CanvasTextView(frame: .zero)
         weak var weakRemoved: ShadedCellTextView?
-        let manager: UndoManager
-        autoreleasepool {
+        let manager: UndoManager = autoreleasepool {
             var removed: ShadedCellTextView? = ShadedCellTextView(frame: .zero)
             weakRemoved = removed
-            manager = removed!.textUndoManager
-            XCTAssertFalse(manager === survivor.textUndoManager)
+            let m = removed!.textUndoManager
+            XCTAssertFalse(m === survivor.textUndoManager)
             window.contentView!.addSubview(removed!)
             XCTAssertFalse(removed!.undoManager === window.undoManager)
             removed!.allowsUndo = true
-            manager.groupsByEvent = false
-            manager.beginUndoGrouping()
+            m.groupsByEvent = false
+            m.beginUndoGrouping()
             removed!.insertText("Cell", replacementRange: NSRange(location: 0, length: 0))
             removed!.breakUndoCoalescing()
-            manager.endUndoGrouping()
+            m.endUndoGrouping()
             removed!.detachTextUndo()
             XCTAssertTrue(removed!.isUndoDetached)
             XCTAssertNil(removed!.undoManager)
             removed!.removeFromSuperview()
             removed = nil
+            return m
         }
         // Keep window and manager alive; AppKit display cycle and autorelease
         // pool must release the detached editor completely.
@@ -85,27 +85,27 @@ final class TextUndoTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         weak var weakEditor: CanvasTextView?
-        let manager: UndoManager
-        autoreleasepool {
+        let manager: UndoManager = autoreleasepool {
             let container = NSTextContainer(containerSize: NSSize(width: 240, height: 1000))
             let layout = NSLayoutManager(); layout.addTextContainer(container)
             let storage = NSTextStorage(); storage.addLayoutManager(layout)
             var editor: CanvasTextView? = CanvasTextView(frame: NSRect(x: 0, y: 0, width: 240, height: 100), textContainer: container)
             weakEditor = editor
-            manager = editor!.textUndoManager
+            let m = editor!.textUndoManager
             window.contentView!.addSubview(editor!)
             editor!.isEditable = true
             editor!.allowsUndo = true
-            manager.groupsByEvent = false
-            manager.beginUndoGrouping()
+            m.groupsByEvent = false
+            m.beginUndoGrouping()
             editor!.insertText("Canvas text", replacementRange: NSRange(location: 0, length: 0))
             editor!.breakUndoCoalescing()
-            manager.endUndoGrouping()
-            XCTAssertTrue(manager.canUndo)
+            m.endUndoGrouping()
+            XCTAssertTrue(m.canUndo)
             editor!.detachTextUndo()
             XCTAssertNil(editor!.undoManager)
             editor!.removeFromSuperview()
             editor = nil
+            return m
         }
         drainAppKitCycle { weakEditor == nil }
         XCTAssertNil(weakEditor)
