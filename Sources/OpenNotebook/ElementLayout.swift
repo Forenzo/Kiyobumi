@@ -25,17 +25,35 @@ enum ElementLayout {
     static func cell(_ text: String) -> NSAttributedString {
         RichTextCodec.attributed(RichTextCodec.fromMarkdown(text.isEmpty ? " " : text))
     }
+    private final class BoxedDouble {
+        let value: Double
+        init(_ value: Double) { self.value = value }
+    }
+    private static let cellHeightCache: NSCache<NSString, BoxedDouble> = {
+        let cache = NSCache<NSString, BoxedDouble>()
+        cache.countLimit = 4096
+        return cache
+    }()
+    static func measureCellHeight(_ text: String, width: Double) -> Double {
+        let quantizedWidth = Int((max(1, width) * 2).rounded())
+        let key = "\(quantizedWidth)|\(text)" as NSString
+        if let cached = cellHeightCache.object(forKey: key) {
+            return cached.value
+        }
+        let measuredText = text.hasSuffix("\n") || text.hasSuffix("\r") ? text + " " : text
+        let rect = cell(measuredText).boundingRect(with: NSSize(width: max(1, width), height: 1_000_000),
+            options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let plain = NSAttributedString(string: measuredText.isEmpty ? " " : measuredText, attributes: [.font: NSFont.systemFont(ofSize: 14)])
+            .boundingRect(with: NSSize(width: max(1, width), height: 1_000_000), options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let result = ceil(Double(max(rect.height, plain.height))) + 2 * cellVerticalPadding
+        cellHeightCache.setObject(BoxedDouble(result), forKey: key)
+        return result
+    }
     static func rows(_ rows: [[String]], columns: [Double], minimum: Double) -> [Double] {
         var heights = rows.map { row in
             row.enumerated().map { index, text in
                 let width = max(1, columns[index] - 2 * cellHorizontalPadding)
-                // A trailing newline creates an empty editing line too.
-                let measuredText = text.hasSuffix("\n") || text.hasSuffix("\r") ? text + " " : text
-                let rect = cell(measuredText).boundingRect(with: NSSize(width: width, height: 1_000_000),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading])
-                let plain = NSAttributedString(string: measuredText.isEmpty ? " " : measuredText, attributes: [.font: NSFont.systemFont(ofSize: 14)])
-                    .boundingRect(with: NSSize(width: width, height: 1_000_000), options: [.usesLineFragmentOrigin, .usesFontLeading])
-                return ceil(Double(max(rect.height, plain.height))) + 2 * cellVerticalPadding
+                return measureCellHeight(text, width: width)
             }.max() ?? 23
         }
         let extra = max(0, minimum - heights.reduce(0, +)) / Double(max(1, heights.count))

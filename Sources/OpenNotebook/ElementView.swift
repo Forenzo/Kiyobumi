@@ -58,10 +58,12 @@ struct ElementView: View {
                                copy.frame.height = ElementLayout.height(copy, editing: isEditing)
                                element = copy
                            })
-            case .image:
-                if let data = imageData, let image = NSImage(data: data) {
-                    Image(nsImage: image).resizable().scaledToFit()
-                } else { Text("Image preview unavailable").foregroundStyle(.secondary) }
+            case .image(let mediaName):
+                MediaImageView(
+                    mediaName: mediaName,
+                    data: imageData,
+                    displaySize: CGSize(width: max(40, element.frame.width - 8), height: max(40, element.frame.height - 8))
+                )
             case .attachment(_, let name):
                 HStack {
                     Image(systemName: "paperclip")

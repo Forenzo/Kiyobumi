@@ -330,9 +330,7 @@ struct PageEditorView: View {
             Button("Image…") {
                 let target = flowInsertionTarget()
                 chooseInsertionFile(title: "Insert image", types: [.image]) { url in
-                    try insertImage(url, target: target)
-                    tool = .select
-                    printoutRevealID = selectedElementID
+                    insertImageAsync(url, target: target)
                 }
             }.disabled(insertionPanel != nil || printoutBusy || printingBusy)
             Button("Document printout…", action: choosePrintout)
@@ -1021,20 +1019,31 @@ struct PageEditorView: View {
                 try Task.checkCancellation()
                 guard page.id == targetPageID else { return }
                 guard !sheets.isEmpty else { throw NotebookFailure.invalid("This document has no printable pages.") }
-                beginAction()
                 var point = insertionPoint
                 var firstElementID: UUID?
                 var inserted: [PageElement] = []
+                var namedSheets: [(String, Data, CGSize)] = []
                 for sheet in sheets {
                     let name = UUID().uuidString.lowercased() + ".pdf"
-                    media[name] = .data(sheet.data)
                     let width = min(720, sheet.size.width * 96 / 72)
                     let height = width * sheet.size.height / sheet.size.width
+                    namedSheets.append((name, sheet.data, CGSize(width: width, height: height)))
                     let element = PageElement(frame: Frame(x: point.x, y: point.y, width: width, height: height),
                         content: .image(mediaName: name))
                     inserted.append(element)
                     if firstElementID == nil { firstElementID = element.id }
                     point.y += height + 24
+                }
+                let backingScale = NSScreen.main?.backingScaleFactor ?? 2
+                for (name, data, displaySize) in namedSheets.prefix(4) {
+                    try Task.checkCancellation()
+                    await MediaPreviewCache.shared.prewarm(mediaName: name, data: data, displaySize: displaySize, backingScale: backingScale)
+                }
+                try Task.checkCancellation()
+                guard page.id == targetPageID else { return }
+                beginAction()
+                for (name, data, _) in namedSheets {
+                    media[name] = .data(data)
                 }
                 if insertIntoFlow(inserted, target: target) {
                     printoutRevealID = selectedElementID
@@ -1074,29 +1083,60 @@ struct PageEditorView: View {
         if case .image(let name) = element.content { return media[name]?.regularFileContents }
         return nil
     }
-    private func insertImage(_ url: URL, target: FlowInsertion? = nil) throws {
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        guard try handle.seekToEnd() <= 50 * 1024 * 1024 else {
-            throw NotebookFailure.invalid("Images must be 50 MB or smaller in this prototype.")
+    private func insertImageAsync(_ url: URL, target: FlowInsertion? = nil, at dropPoint: CGPoint? = nil) {
+        finishEditing(); endSubheaderEditing()
+        let targetPageID = page.id
+        let backingScale = NSScreen.main?.backingScaleFactor ?? 2
+        Task { @MainActor in
+            do {
+                let prepared = try await Task.detached(priority: .userInitiated) { () -> (name: String, data: Data, size: CGSize) in
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    let resolved = url.resolvingSymlinksInPath()
+                    let handle = try FileHandle(forReadingFrom: resolved)
+                    defer { try? handle.close() }
+                    guard try handle.seekToEnd() <= 50 * 1024 * 1024 else {
+                        throw NotebookFailure.invalid("Images must be 50 MB or smaller.")
+                    }
+                    try handle.seek(toOffset: 0)
+                    let data = try handle.readToEnd() ?? Data()
+                    let ext = resolved.pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+                    let name = UUID().uuidString.lowercased() + (ext.isEmpty ? ".bin" : "." + ext)
+                    guard let intrinsic = MediaPreviewCache.probeSize(data: data, mediaName: name),
+                          intrinsic.width > 0, intrinsic.height > 0 else {
+                        throw NotebookFailure.invalid("This image could not be decoded.")
+                    }
+                    let width = min(500.0, Double(intrinsic.width))
+                    let height = width * Double(intrinsic.height) / Double(intrinsic.width)
+                    let displaySize = CGSize(width: width, height: height)
+                    await MediaPreviewCache.shared.prewarm(mediaName: name, data: data, displaySize: displaySize, backingScale: backingScale)
+                    return (name, data, displaySize)
+                }.value
+                guard page.id == targetPageID else { return }
+                insertPreparedImage(name: prepared.name, data: prepared.data, size: prepared.size, target: target, at: dropPoint)
+            } catch {
+                imageError = String(error.localizedDescription.prefix(800))
+            }
         }
-        try handle.seek(toOffset: 0)
-        let data = try handle.readToEnd() ?? Data()
-        guard let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 else {
-            throw NotebookFailure.invalid("This image could not be decoded.")
-        }
+    }
+    private func insertPreparedImage(name: String, data: Data, size: CGSize, target: FlowInsertion? = nil, at dropPoint: CGPoint? = nil) {
         finishEditing(); beginAction()
-        let ext = url.pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
-        let name = UUID().uuidString.lowercased() + (ext.isEmpty ? ".bin" : "." + ext)
         media[name] = .data(data)
-        let width = min(500, image.size.width)
-        let height = width * image.size.height / image.size.width
-        let element = PageElement(frame: Frame(x: 60, y: 60, width: width, height: height), content: .image(mediaName: name))
-        if insertIntoFlow([element], target: target) { return }
-        page.elements.append(element); selectedElementID = element.id
+        let origin = dropPoint ?? CGPoint(x: 60, y: max(60, insertionPoint.y))
+        let element = PageElement(
+            frame: Frame(x: max(0, Double(origin.x)), y: max(0, Double(origin.y)), width: Double(size.width), height: Double(size.height)),
+            content: .image(mediaName: name)
+        )
+        if insertIntoFlow([element], target: target) {
+            tool = .select
+            printoutRevealID = selectedElementID
+            return
+        }
+        page.elements.append(element)
+        selectedElementID = element.id
+        tool = .select
         touch(); endAction()
+        printoutRevealID = element.id
     }
     private func beginAction() {
         if actionStart == nil { actionStart = page }

@@ -22,10 +22,12 @@ struct NotebookRootView: View {
     @KiyobumiState private var showingRename = false
     @KiyobumiState private var headerError: String?
     @KiyobumiState private var pageColumnWidth: CGFloat = 180
+    @KiyobumiState private var cachedHeaders = PageHeaderMetadata()
+    @KiyobumiState private var cachedSearchResults: [SearchResult] = []
 
     private var selectedSubtitle: String {
         guard let id = selectedPageID else { return "" }
-        return (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName]).text(for: id)) ?? ""
+        return cachedHeaders.text(for: id)
     }
 
     var body: some View {
@@ -112,8 +114,53 @@ struct NotebookRootView: View {
                 }
             }.padding(24).frame(width: 360)
         }
-        .onAppear(perform: selectInitial)
+        .onAppear {
+            selectInitial()
+            refreshHeaderCache()
+        }
         .onChange(of: selectedSectionID) { _ in selectFirstPage() }
+        .onChange(of: ancillary[PageHeaderMetadata.fileName]) { _ in refreshHeaderCache() }
+        .task(id: SearchTrigger(query: query, pageCount: notebook.pages.count, sectionCount: notebook.sections.count, headerCount: cachedHeaders.subheaders.count)) {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                cachedSearchResults = []
+                return
+            }
+            do { try await Task.sleep(nanoseconds: 120_000_000) }
+            catch { return }
+            let notebookSnapshot = notebook
+            let headersSnapshot = cachedHeaders
+            let matches = await Task.detached(priority: .userInitiated) { () -> [SearchResult] in
+                var results: [SearchResult] = []
+                for section in notebookSnapshot.sections {
+                    for id in section.pageIDs {
+                        if Task.isCancelled { return [] }
+                        guard let page = notebookSnapshot.pages[id] else { continue }
+                        let sub = headersSnapshot.text(for: id)
+                        if page.title.localizedCaseInsensitiveContains(trimmed)
+                            || (!sub.isEmpty && sub.localizedCaseInsensitiveContains(trimmed))
+                            || page.searchableText.localizedCaseInsensitiveContains(trimmed) {
+                            results.append(SearchResult(section: section, page: page))
+                        }
+                    }
+                }
+                return results
+            }.value
+            if !Task.isCancelled {
+                cachedSearchResults = matches
+            }
+        }
+    }
+
+    private func refreshHeaderCache() {
+        cachedHeaders = (try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])) ?? PageHeaderMetadata()
+    }
+
+    private struct SearchTrigger: Equatable {
+        let query: String
+        let pageCount: Int
+        let sectionCount: Int
+        let headerCount: Int
     }
 
     private var sidebarAccent: Color {
@@ -158,22 +205,11 @@ struct NotebookRootView: View {
         }.padding(.top, 8)
     }
     private var selectedSection: Section? { notebook.sections.first { $0.id == selectedSectionID } }
-    private var searchResults: [SearchResult] {
-        let headers = try? PageHeaderMetadata.read(ancillary[PageHeaderMetadata.fileName])
-        return notebook.sections.flatMap { section in
-            section.pageIDs.compactMap { id -> SearchResult? in
-                guard let page = notebook.pages[id] else { return nil }
-                let searchable = page.searchableText + "\n" + (headers?.text(for: id) ?? "")
-                guard searchable.localizedCaseInsensitiveContains(query) else { return nil }
-                return SearchResult(section: section, page: page)
-            }
-        }
-    }
-    private struct SearchResult: Identifiable { var section: Section; var page: Page; var id: UUID { page.id } }
+    private struct SearchResult: Identifiable, Sendable { var section: Section; var page: Page; var id: UUID { page.id } }
     @ViewBuilder private var pageList: some View {
         if !query.isEmpty {
             List {
-                ForEach(searchResults) { result in
+                ForEach(cachedSearchResults) { result in
                     Button {
                         selectedSectionID = result.section.id; selectedPageID = result.page.id
                     } label: {
@@ -185,7 +221,7 @@ struct NotebookRootView: View {
                         .listRowBackground(appearance.theme == .classic ? nil : Color.clear)
                 }
             }.scrollContentBackground(appearance.theme == .classic ? .automatic : .hidden)
-             .overlay { if searchResults.isEmpty { Text("No matching pages").foregroundStyle(.secondary) } }
+             .overlay { if cachedSearchResults.isEmpty { Text("No matching pages").foregroundStyle(.secondary) } }
         } else if let section = selectedSection {
             VStack(spacing: 0) {
                 List(selection: $selectedPageID) {
