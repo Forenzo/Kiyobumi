@@ -458,24 +458,6 @@ struct NotebookRootView: View {
             let currentSort = cachedOrg.sortOrder(for: section.id)
             let orderedIDs = cachedOrg.orderedPageIDs(in: section, pages: notebook.pages)
             VStack(spacing: 0) {
-                HStack {
-                    Text(section.name).font(.caption.weight(.semibold)).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer()
-                    Menu {
-                        ForEach(PageSortOrder.allCases, id: \.self) { order in
-                            Button(order == currentSort ? "✓ \(order.displayName)" : order.displayName) {
-                                updateOrganization { $0.setSortOrder(order, for: section.id) }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down").font(.caption)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .help("Sort pages (\(currentSort.displayName))")
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                Divider()
                 List(selection: $selectedPageID) {
                     ForEach(orderedIDs, id: \.self) { pageID in
                         if let page = notebook.pages[pageID] {
@@ -526,6 +508,20 @@ struct NotebookRootView: View {
                         .disabled(!canAddSubpage)
                         .help("New subpage beneath the selected page (up to two indent levels)")
                         .accessibilityLabel("New subpage")
+                    Spacer(minLength: 4)
+                    Menu {
+                        ForEach(PageSortOrder.allCases, id: \.self) { order in
+                            Button(order == currentSort ? "✓ \(order.displayName)" : order.displayName) {
+                                updateOrganization { $0.setSortOrder(order, for: section.id) }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down").font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .help("Sort pages (\(currentSort.displayName))")
+                    .accessibilityLabel("Sort pages")
                 }.font(.system(size: 12)).buttonStyle(.borderless).controlSize(.small)
                  .padding(.horizontal, 6).padding(.vertical, 10)
             }

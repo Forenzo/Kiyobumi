@@ -30,10 +30,17 @@ cp macOS/Info.plist "$app_path/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :DTPlatformName string macosx" "$app_path/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :DTPlatformVersion string $sdk_version" "$app_path/Contents/Info.plist"
 {
+    echo "Architecture: $(uname -m)"
+    sw_vers || true
+    xcrun xcodebuild -version || echo "Xcode version unavailable (Command Line Tools)"
     xcrun swift --version
-    echo "SDK: $sdk_path ($sdk_version)"
+    echo "SDK: $sdk_path ($sdk_version, build $(xcrun --sdk macosx --show-sdk-build-version || echo unknown))"
+    echo "Deployment target: ${MACOSX_DEPLOYMENT_TARGET:-default}"
     echo "Backend: native"
+    echo "--- Kiyobumi Mach-O ---"
     xcrun vtool -show-build "$app_path/Contents/MacOS/Kiyobumi" || echo "Mach-O build inspection unavailable"
+    echo "--- one-import Mach-O ---"
+    xcrun vtool -show-build "rust/target/release/one-import" || echo "Mach-O build inspection unavailable"
 } > "$app_path/Contents/Resources/BuildInfo.txt"
 for tile in cinema geometry jazz; do
   [[ -s "macOS/Themes/$tile.png" ]] || { echo "Missing theme tile: $tile" >&2; exit 1; }

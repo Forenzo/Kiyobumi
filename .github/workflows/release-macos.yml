@@ -19,9 +19,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -44,7 +44,7 @@ jobs:
           echo "Swift test exit status: 0" >> "$report"
       - name: Verify desktop import package
         run: python3 scripts/test-import.py
-      - name: Verify bundle and package
+      - name: Verify SDK, bundle and package
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -55,6 +55,14 @@ jobs:
           test "$(uname -m)" = "$ARCH"
           actual_short_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
           test "$actual_short_version" = "$expected_short_version"
+          min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          test "$min_os" = "13.0"
+          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+          sdk_major="${sdk_version%%.*}"
+          echo "Linked macOS SDK version: $sdk_version (major $sdk_major)"
+          test "$sdk_major" -ge 26
+          cp "$app/Contents/Resources/BuildInfo.txt" "Kiyobumi-$version-macos-$ARCH-buildinfo.txt"
+          cat "Kiyobumi-$version-macos-$ARCH-buildinfo.txt"
           codesign --verify --deep --strict --verbose=2 "$app"
           for binary in "$app/Contents/MacOS/Kiyobumi" "$app/Contents/Resources/one-import"; do
             lipo "$binary" -verify_arch "$ARCH"
@@ -89,16 +97,53 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          title="Kiyobumi $version"
+          if [[ "$version" == "0.8.0-beta.1" ]]; then
+            title="Kiyobumi 0.8.0 — Beta 1"
+          fi
+          prerelease_flag=""
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          cat > release-notes.md <<EOF
+          Pre-release build of **${title}** from \`work/0.8.0-editing-performance\`.
+
+          > **Important:** Back up your notebooks before testing new 0.8.0 schema features (schema version 7). You can test this beta alongside your stable \`0.7.10\` installation (for example, rename the app bundle to \`Kiyobumi Beta.app\` in \`/Applications\`).
+
+          ### Interface Restoration (macOS 26 SDK)
+          - Built on \`macos-26\` (Apple Silicon, \`arm64\`) and \`macos-26-intel\` (Intel, \`x86_64\`) instead of \`macos-15\` / \`macos-15-intel\` (SDK 15.5, Swift 6.1.2).
+          - Restores full-height sidebars extending into the title bar, rounded sidebar toggle, capsule-shaped live word counter, rounded color well, soft toolbar group borders, and \`toolbar(removing: .title)\` (which requires Swift 6.2+).
+          - Moved the page sort menu to the bottom bar alongside **New page** and **Subpage** so the page list starts directly beneath the word counter capsule.
+          - Retains \`MACOSX_DEPLOYMENT_TARGET=13.0\` for macOS 13+ compatibility.
+
+          ### Highlights in 0.8.0
+          - **Phase 1 — Repairs & optimization:** Hardened undo teardown/lifetime tests, repaired printout insertion (PDF, DOCX, DOC, ODT, RTF, TXT, Markdown), added async media preview caching while preserving original image quality and vector PDFs, and improved large-notebook responsiveness.
+          - **Phase 2 — Advanced table editing:** Insert/delete/duplicate/reorder rows and columns, multi-cell selection, rectangular TSV copy/paste, keyboard navigation, rich text formatting, cell alignment, merged cells, configurable borders, and table styles.
+          - **Phase 3 — Canvas & editing:** Multi-object selection, grouping, duplication, alignment, layer ordering, image crop/rotation, drag-and-drop file insertion, direct clipboard image insertion, format painter, internal \`kiyobumi://page/<uuid>\` links, find & replace, and collapsible note content.
+          - **Phase 4 — Notebook organization:** Section groups, cross-notebook page move/copy, section duplication, recently deleted pages/sections, favorite pages, page sorting, and local automatic backups/page history.
+          - **OneNote importer:** Preserves highlights, rich tables, column widths, shading, borders, and section groups.
+
+          ### Signing & Installation
+          - These builds are **ad-hoc signed** and are **not Apple notarized**. On first launch, macOS Gatekeeper may ask you to allow the app in **System Settings → Privacy & Security** (or right-click → Open).
+          - Verify downloads using the attached \`.sha256\` checksum files.
+          - Compiler, SDK, and \`vtool -show-build\` metadata are attached in the \`-buildinfo.txt\` files alongside the full \`-tests.txt\` XCTest reports.
+
+          ### Known Limitations & Remaining Checks
+          - Manual visual verification on macOS (trackpad gestures, drag-and-drop, Dark Mode, Classic/Cinema/Deco/Jazz themes, window resizing, and sidebar collapse/reopen) is still recommended before merging into \`main\`.
+          - Cross-notebook page transfer does not automatically sync into an already-open dirty destination window.
+          - Legacy binary \`.doc\` printout conversion still depends on AppKit's importer.
+          - Local automatic backups omit large binary media blobs.
+
+          **Full Changelog**: https://github.com/Forenzo/Kiyobumi/compare/v0.7.10...${RELEASE_TAG}
+          EOF
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file release-notes.md $prerelease_flag
             gh release upload "$RELEASE_TAG" packages/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            prerelease_flag=""
-            if [[ "$RELEASE_TAG" == *-* ]]; then
-              prerelease_flag="--prerelease"
-            fi
             gh release create "$RELEASE_TAG" packages/* \
               --repo "$GITHUB_REPOSITORY" \
-              --title "Kiyobumi ${RELEASE_TAG#v}" \
-              --generate-notes \
+              --title "$title" \
+              --notes-file release-notes.md \
               $prerelease_flag
           fi
