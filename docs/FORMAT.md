@@ -138,3 +138,34 @@ filename containing one PDF page. No external file reference or executable
 object is stored. Text/document imports are rendered into these PDF media pages.
 Source PDF sheets are stored separately, so shared PDF resources can repeat
 across sheets. This preserves vector content without rasterizing whole pages.
+
+## Versions 5–7 (flow containers, paper design, advanced tables and canvas metadata)
+
+Kiyobumi 0.8.0 reads schema versions 1–7 and escalates the written version only
+when newer features are present (otherwise continuing to write schema 3–6):
+
+- **Version 5** (`element.flowBlocks`): ordered, non-nested content blocks inside
+  a movable container box.
+- **Version 6** (`page.paperDesign`, `element.tableCellColors`): custom paper
+  colors/margins/ruling and per-cell table background shading.
+- **Version 7** (Kiyobumi 0.8.0):
+  - `element.tableCellAlignments`: optional `"row:col"` map of `"left"`, `"center"`, or `"right"`.
+  - `element.tableCellRichText`: optional `"row:col"` map of portable `RichTextContent` values kept in sync with `rows[row][col]`.
+  - `element.tableStyle`: optional border configuration (`borderColorHex`, `borderWidth` in `0…6`, `showHorizontalBorders`, `showVerticalBorders`, `showOuterBorder`) and preset styling (`preset`, `headerRow`, `headerColorHex`, `bandedRows`, `bandColorHex`).
+  - `element.tableMergedRegions`: optional list of validated, non-overlapping merged cell spans (`row`, `column`, `rowSpan`, `colSpan`).
+  - `element.groupID`: optional UUID grouping multiple canvas elements so they select and move together.
+  - `element.imageCrop` and `element.imageRotation`: optional non-destructive normalized crop rect (`0…1`) and quarter-turn rotation (`0`, `90`, `180`, `270`). Original media bytes are never altered.
+  - `element.isCollapsed`: optional boolean collapsing a text or flow container to a single-line summary bar without losing its contents.
+  - Internal page hyperlinks: `textFormat.link` additionally permits `kiyobumi://page/<uuid>` for in-notebook page navigation.
+
+## Ancillary organization and trash metadata (Kiyobumi 0.8.0)
+
+- `kiyobumi-organization.json` (`org.kiyobumi.organization`, version 1): stores
+  section groups, favorite page UUIDs, and per-section page sort orders without
+  changing the core manifest schema.
+- `kiyobumi-trash.json` (`org.kiyobumi.trash`, version 1): stores recently
+  deleted pages and sections (with subheaders) so they can be restored intact
+  while keeping `manifest.json` and `pages/` free of orphan entries.
+- Local automatic backups and per-page revision snapshots live outside the
+  notebook package under `~/Library/Application Support/Kiyobumi/Backups/<notebook-id>/`.
+
