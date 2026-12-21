@@ -15,8 +15,12 @@ final class MediaPreviewCache: @unchecked Sendable {
         return c
     }()
 
+    private struct SendableImage: @unchecked Sendable {
+        let image: NSImage
+    }
+
     private let lock = NSLock()
-    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var inFlight: [String: Task<SendableImage?, Never>] = [:]
 
     static func pixelBucket(for targetPixels: CGFloat) -> Int {
         let clamped = max(256, min(4096, Int(ceil(targetPixels))))
@@ -118,13 +122,13 @@ final class MediaPreviewCache: @unchecked Sendable {
             return hit
         }
 
-        let task: Task<NSImage?, Never>
+        let task: Task<SendableImage?, Never>
         lock.lock()
         if let existing = inFlight[key] {
             task = existing
             lock.unlock()
         } else {
-            let created = Task.detached(priority: .userInitiated) { [weak self] () -> NSImage? in
+            let created = Task.detached(priority: .userInitiated) { [weak self] () -> SendableImage? in
                 let decoded = Self.decodePreview(mediaName: mediaName, data: data, maxPixelSize: bucket)
                 if let self, let image = decoded {
                     let cost = Self.estimatedByteCost(image)
@@ -135,13 +139,13 @@ final class MediaPreviewCache: @unchecked Sendable {
                     self.inFlight.removeValue(forKey: key)
                     self.lock.unlock()
                 }
-                return decoded
+                return decoded.map(SendableImage.init)
             }
             inFlight[key] = created
             task = created
             lock.unlock()
         }
-        return await task.value
+        return await task.value?.image
     }
 
     func prewarm(mediaName: String, data: Data, displaySize: CGSize, backingScale: CGFloat = 2) async {
@@ -247,6 +251,8 @@ struct MediaImageView: View {
     let mediaName: String
     let data: Data?
     let displaySize: CGSize
+    var crop: ImageCrop? = nil
+    var rotation: Int? = nil
     @KiyobumiState private var loadedImage: NSImage?
     @KiyobumiState private var loadedKey: String = ""
 
@@ -271,9 +277,7 @@ struct MediaImageView: View {
 
         Group {
             if let image = immediate {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
+                renderedImage(image)
             } else if data != nil {
                 ZStack {
                     Color.gray.opacity(0.08)
@@ -299,6 +303,29 @@ struct MediaImageView: View {
                 loadedImage = decoded
                 loadedKey = requestKey
             }
+        }
+    }
+
+    @ViewBuilder
+    private func renderedImage(_ image: NSImage) -> some View {
+        let angle = Angle.degrees(Double(rotation ?? 0))
+        if let crop, !crop.isFullFrame, crop.isValid {
+            GeometryReader { geo in
+                let fullW = geo.size.width / max(0.01, crop.width)
+                let fullH = geo.size.height / max(0.01, crop.height)
+                Image(nsImage: image)
+                    .resizable()
+                    .frame(width: fullW, height: fullH)
+                    .offset(x: -crop.x * fullW, y: -crop.y * fullH)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    .clipped()
+            }
+            .rotationEffect(angle)
+        } else {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .rotationEffect(angle)
         }
     }
 }

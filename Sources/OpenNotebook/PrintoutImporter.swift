@@ -501,7 +501,7 @@ enum PrintoutImporter {
             let manager = NSLayoutManager()
             storage.addLayoutManager(manager)
             if storage.length > 0 {
-                manager.ensureGlyphs(forCharacterRange: NSRange(location: 0, length: storage.length), actualCharacterRange: nil)
+                manager.ensureGlyphs(forCharacterRange: NSRange(location: 0, length: storage.length))
             }
             var consumed = 0
             repeat {
