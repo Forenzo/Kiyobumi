@@ -95,31 +95,39 @@ private final class NotebookPrintSheet: NSView {
         self.snapshot = snapshot; self.media = media; self.canvasWidth = canvasWidth
         self.scale = scale; self.sliceOffset = sliceOffset
         super.init(frame: CGRect(origin: .zero, size: paper.size))
+        self.appearance = NSAppearance(named: .aqua)
     }
     required init?(coder: NSCoder) { fatalError("Not used") }
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.white.setFill(); bounds.fill()
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        context.saveGState()
-        context.clip(to: bounds.insetBy(dx: 24, dy: 24))
-        context.translateBy(x: 24, y: 24); context.scaleBy(x: scale, y: scale)
-        context.translateBy(x: 0, y: -sliceOffset)
-        let design = snapshot.page.paperDesign ?? PaperDesign()
-        context.setFillColor(NSColor(Color(hex: design.paperColor)).cgColor)
-        context.fill(CGRect(x: 0, y: sliceOffset, width: canvasWidth, height: bounds.height / scale))
-        if sliceOffset < headerHeight { drawHeader() }
-        context.translateBy(x: 0, y: headerHeight)
-        drawPaper(context)
-        // Ink overlays allow annotations on imported PDF printouts.
-        let visible = CGRect(x: 0, y: sliceOffset - headerHeight, width: canvasWidth, height: bounds.height / scale)
-        let elements = snapshot.page.elements.filter {
-            CGRect(x: $0.frame.x, y: $0.frame.y, width: max(1, $0.frame.width), height: max(1, $0.frame.height))
-                .insetBy(dx: -16, dy: -16).intersects(visible)
+        let render = {
+            NSColor.white.setFill(); self.bounds.fill()
+            guard let context = NSGraphicsContext.current?.cgContext else { return }
+            context.saveGState()
+            context.clip(to: self.bounds.insetBy(dx: 24, dy: 24))
+            context.translateBy(x: 24, y: 24); context.scaleBy(x: self.scale, y: self.scale)
+            context.translateBy(x: 0, y: -self.sliceOffset)
+            let design = self.snapshot.page.paperDesign ?? PaperDesign()
+            context.setFillColor(NSColor(Color(hex: design.paperColor)).cgColor)
+            context.fill(CGRect(x: 0, y: self.sliceOffset, width: self.canvasWidth, height: self.bounds.height / self.scale))
+            if self.sliceOffset < self.headerHeight { self.drawHeader() }
+            context.translateBy(x: 0, y: self.headerHeight)
+            self.drawPaper(context)
+            // Ink overlays allow annotations on imported PDF printouts.
+            let visible = CGRect(x: 0, y: self.sliceOffset - self.headerHeight, width: self.canvasWidth, height: self.bounds.height / self.scale)
+            let elements = self.snapshot.page.elements.filter {
+                CGRect(x: $0.frame.x, y: $0.frame.y, width: max(1, $0.frame.width), height: max(1, $0.frame.height))
+                    .insetBy(dx: -16, dy: -16).intersects(visible)
+            }
+            for element in elements { self.drawElement(element, context: context) }
+            for element in elements { if case .ink(let strokes) = element.content { self.drawInk(strokes, element: element, context: context) } }
+            context.restoreGState()
         }
-        for element in elements { drawElement(element, context: context) }
-        for element in elements { if case .ink(let strokes) = element.content { drawInk(strokes, element: element, context: context) } }
-        context.restoreGState()
+        if let aqua = NSAppearance(named: .aqua) {
+            aqua.performAsCurrentDrawingAppearance(render)
+        } else {
+            render()
+        }
     }
     private func text(_ string: String, size: CGFloat, color: NSColor = .black) -> NSAttributedString {
         NSAttributedString(string: string, attributes: [.font: NSFont.systemFont(ofSize: size), .foregroundColor: color])
