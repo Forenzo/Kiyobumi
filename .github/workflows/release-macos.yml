@@ -5,8 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v0.8.0-beta.1)'
+        description: 'Release tag to build and publish (e.g. v0.8.0-beta.2)'
         required: true
+        type: string
+      artifact_run_id:
+        description: 'Optional existing workflow run ID containing verified Kiyobumi-macos-* artifacts'
+        required: false
         type: string
 permissions:
   contents: read
@@ -15,6 +19,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
+    if: ${{ inputs.artifact_run_id == '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -79,14 +84,25 @@ jobs:
           if-no-files-found: error
   publish:
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.artifact_run_id != '')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.artifact_run_id == '' }}
         with:
+          pattern: Kiyobumi-macos-*
+          merge-multiple: true
+          path: packages
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.artifact_run_id != '' }}
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run_id }}
           pattern: Kiyobumi-macos-*
           merge-multiple: true
           path: packages
