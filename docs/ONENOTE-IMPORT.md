@@ -95,3 +95,18 @@ Import failure messages now separate the summary from a bounded diagnostic
 log in a scrollable sheet. Close remains outside the log and always visible;
 Return/Escape dismiss it. The converter still stages and validates the whole
 import before merging into the current notebook.
+
+## 0.8.0 importer fidelity improvements
+
+Using Kiyobumi's Schema 4–7 capabilities and ancillary organization metadata,
+`one-import` now preserves:
+
+- **Text highlights** (`highlightHex`) on rich text runs and paragraph defaults.
+- **Numbered list prefixes** (`1. `, `2. `, …) distinguished from bullet lists.
+- **Table column widths** (`tableColumnWidths`) converted from OneNote half-inch widths.
+- **Table cell background shading** (`tableCellColors`).
+- **Table border visibility** (`tableStyle` with borderless/plain preset when hidden in OneNote).
+- **Table cell rich text and alignment** (`tableCellRichText` and `tableCellAlignments`) kept synchronized with plain cell strings.
+- **Native section groups** written to `kiyobumi-organization.json` (`org.kiyobumi.organization`, version 1) alongside section entries.
+- **Dynamic schema version escalation** (`schemaVersion` 3, 4, 6, or 7) based on the features actually emitted by the imported notebook.
+

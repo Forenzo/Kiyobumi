@@ -10,6 +10,7 @@ struct FlowBoxView: View {
     let onDoneEditing: () -> Void
     let mediaLookup: (PageElement) -> Data?
     let saveAttachment: (PageElement) -> Void
+    var onCheckpointUndo: () -> Void = {}
     @KiyobumiState private var activeID: UUID?
     @KiyobumiState private var blockSelected = false
     @KiyobumiState private var selectionToken = UUID()
@@ -26,7 +27,8 @@ struct FlowBoxView: View {
                     onSaveAttachment: { saveAttachment(block) }, textTools: tools,
                     onMove: { _ in }, onMoveEnd: {},
                     onRequestEditing: { activeID = block.id; blockSelected = false; onRequestEditing() },
-                    embedded: true))
+                    embedded: true,
+                    onCheckpointUndo: onCheckpointUndo))
                     .contextMenu { blockMenu(block) }
                     .overlay(alignment: .topLeading) {
                         EmbeddedBlockSelectionBorder(width: block.frame.width, height: block.frame.height,
@@ -63,6 +65,7 @@ struct FlowBoxView: View {
     }
 
     private func removeBlock(_ id: UUID) {
+        onCheckpointUndo()
         tools.finish()
         tools.canvasView?.window?.makeFirstResponder(nil)
         var copy = element
@@ -85,34 +88,51 @@ struct FlowBoxView: View {
     @ViewBuilder private func blockMenu(_ block: PageElement) -> some View {
         Button("Select block") { selectBlock(block) }
         if case .table(let rows) = block.content {
-            Button("Add row") {
+            Button("Add row at end") {
+                onCheckpointUndo()
                 var copy = block
-                copy.content = .table(rows: rows + [Array(repeating: "", count: rows.first?.count ?? 1)])
-                binding(block).wrappedValue = copy
+                if TableOperations.insertRow(in: &copy, at: max(0, rows.count - 1), above: false) != nil {
+                    binding(block).wrappedValue = copy
+                }
             }.disabled(rows.count >= 1000 || (rows.count + 1) * (rows.first?.count ?? 1) > 20_000)
-            Button("Add column") {
+            Button("Add column at end") {
+                onCheckpointUndo()
                 var copy = block
-                copy.content = .table(rows: rows.map { $0 + [""] })
-                let widths = ElementLayout.columns(rows, width: block.frame.width - 8, saved: block.tableColumnWidths) + [160]
-                copy.tableColumnWidths = widths.map { max(0.001, $0 - 48) }
-                copy.frame.width = widths.reduce(0, +) + 8
-                binding(block).wrappedValue = copy
+                if TableOperations.insertColumn(in: &copy, at: max(0, (rows.first?.count ?? 1) - 1), before: false) != nil {
+                    binding(block).wrappedValue = copy
+                }
             }.disabled((rows.first?.count ?? 0) >= 100 || rows.count * ((rows.first?.count ?? 0) + 1) > 20_000)
             Button("Remove last row") {
-                var copy = block; copy.content = .table(rows: Array(rows.dropLast())); copy.trimCellColors()
-                binding(block).wrappedValue = copy
+                onCheckpointUndo()
+                var copy = block
+                if TableOperations.deleteRows(in: &copy, range: (rows.count - 1)...(rows.count - 1)) {
+                    binding(block).wrappedValue = copy
+                }
             }.disabled(rows.count <= 1)
             Button("Remove last column") {
-                var copy = block; copy.content = .table(rows: rows.map { Array($0.dropLast()) }); copy.trimCellColors()
-                let widths = Array(ElementLayout.columns(rows, width: block.frame.width - 8, saved: block.tableColumnWidths).dropLast())
-                copy.tableColumnWidths = widths.map { max(0.001, $0 - 48) }
-                copy.frame.width = widths.reduce(0, +) + 8
-                binding(block).wrappedValue = copy
+                onCheckpointUndo()
+                var copy = block
+                let lastCol = (rows.first?.count ?? 1) - 1
+                if TableOperations.deleteColumns(in: &copy, range: lastCol...lastCol) {
+                    binding(block).wrappedValue = copy
+                }
             }.disabled((rows.first?.count ?? 0) <= 1)
+            Menu("Table Style") {
+                ForEach(TableStylePreset.allCases, id: \.self) { preset in
+                    Button(preset.displayName) {
+                        onCheckpointUndo()
+                        var copy = block
+                        TableOperations.applyStylePreset(preset, to: &copy)
+                        binding(block).wrappedValue = copy
+                    }
+                }
+            }
         }
         if case .image = block.content {
             Button("Smaller image") { scaleImage(block, factor: 0.8) }
             Button("Larger image") { scaleImage(block, factor: 1.25) }
+            Button("Rotate 90° Right") { rotateImage(block, delta: 90) }
+            Button("Rotate 90° Left") { rotateImage(block, delta: -90) }
         }
         if case .attachment = block.content {
             Button("Save attachment…") { saveAttachment(block) }
@@ -123,10 +143,22 @@ struct FlowBoxView: View {
     }
 
     private func scaleImage(_ block: PageElement, factor: Double) {
+        onCheckpointUndo()
         var copy = block
         let width = min(4000, max(40, copy.frame.width * factor))
         copy.frame.height *= width / max(1, copy.frame.width)
         copy.frame.width = width
+        binding(block).wrappedValue = copy
+    }
+
+    private func rotateImage(_ block: PageElement, delta: Int) {
+        onCheckpointUndo()
+        var copy = block
+        let next = ((copy.imageRotation ?? 0) + delta % 360 + 360) % 360
+        copy.imageRotation = next == 0 ? nil : next
+        let w = copy.frame.width
+        copy.frame.width = copy.frame.height
+        copy.frame.height = w
         binding(block).wrappedValue = copy
     }
 }

@@ -54,7 +54,7 @@ struct NotebookDocument: FileDocument, Sendable {
         decoder.dateDecodingStrategy = .iso8601
         try Self.checkJSONKeys(manifestData, kind: "manifest")
         let manifest = try decoder.decode(NotebookManifest.self, from: manifestData)
-        guard manifest.format == "org.opennotebook.notebook", (1...6).contains(manifest.schemaVersion) else {
+        guard manifest.format == "org.opennotebook.notebook", (1...7).contains(manifest.schemaVersion) else {
             throw NotebookFailure.invalid("This notebook format or version is not supported. No changes were made.")
         }
         var pages: [UUID: Page] = [:]
@@ -103,6 +103,9 @@ struct NotebookDocument: FileDocument, Sendable {
         if notebook.pages.values.contains(where: { page in
             page.paperDesign != nil || page.elements.flatMap { [$0] + ($0.flowBlocks ?? []) }.contains { $0.tableCellColors != nil }
         }) { manifest.schemaVersion = 6 }
+        if notebook.pages.values.contains(where: { page in
+            page.elements.flatMap { [$0] + ($0.flowBlocks ?? []) }.contains { $0.usesSchema7Features }
+        }) { manifest.schemaVersion = 7 }
         var files = ancillary.mapValues { $0.wrapper() }
         files["manifest.json"] = FileWrapper(regularFileWithContents: try encoder.encode(manifest))
         var pageFiles: [String: FileWrapper] = [:]
@@ -114,8 +117,18 @@ struct NotebookDocument: FileDocument, Sendable {
         return FileWrapper(directoryWithFileWrappers: files)
     }
 
-    private static func validColor(_ color: String) -> Bool {
+    static func validColor(_ color: String) -> Bool {
         color.count == 7 && color.hasPrefix("#") && color.dropFirst().allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    static func validLink(_ link: String) -> Bool {
+        guard let url = URL(string: link), let scheme = url.scheme?.lowercased() else { return false }
+        if ["http", "https", "mailto"].contains(scheme) { return true }
+        if scheme == "kiyobumi", url.host?.lowercased() == "page" {
+            let uuidString = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return UUID(uuidString: uuidString) != nil
+        }
+        return false
     }
 
     // Unknown fields are rejected until the codec gains extension dictionaries.
@@ -129,8 +142,19 @@ struct NotebookDocument: FileDocument, Sendable {
             "manifest": ["format", "schemaVersion", "id", "name", "sections"],
             "section": ["id", "name", "colorHex", "pageIDs"],
             "page": ["id", "title", "createdAt", "modifiedAt", "elements", "level", "background", "paperDesign"],
-            "element": ["id", "frame", "content", "minimumHeight", "tableColumnWidths", "flowBlocks", "tableCellColors"],
+            "element": [
+                "id", "frame", "content", "minimumHeight", "tableColumnWidths", "flowBlocks", "tableCellColors",
+                "tableCellAlignments", "tableCellRichText", "tableStyle", "tableMergedRegions",
+                "groupID", "imageCrop", "imageRotation", "isCollapsed"
+            ],
             "paperDesign": ["paperColor", "ruleColor", "spacing", "marginEnabled", "marginPosition", "marginColor"],
+            "tableStyle": [
+                "preset", "borderColorHex", "borderWidth", "showHorizontalBorders",
+                "showVerticalBorders", "showOuterBorder", "headerRow", "headerColorHex",
+                "bandedRows", "bandColorHex"
+            ],
+            "tableMergedRegion": ["row", "column", "rowSpan", "colSpan"],
+            "imageCrop": ["x", "y", "width", "height"],
             "frame": ["x", "y", "width", "height"],
             "text": ["type", "markdown"], "image": ["type", "mediaName"],
             "richText": ["type", "value"],
@@ -166,6 +190,18 @@ struct NotebookDocument: FileDocument, Sendable {
             if let content = fields["content"] as? [String: Any], let type = content["type"] as? String {
                 try checkObject(content, kind: type)
             }
+            if let style = fields["tableStyle"], !(style is NSNull) {
+                try checkObject(style, kind: "tableStyle")
+            }
+            if let merges = fields["tableMergedRegions"] as? [Any] {
+                for region in merges { try checkObject(region, kind: "tableMergedRegion") }
+            }
+            if let richCells = fields["tableCellRichText"] as? [String: Any] {
+                for cellValue in richCells.values { try checkObject(cellValue, kind: "richValue") }
+            }
+            if let crop = fields["imageCrop"], !(crop is NSNull) {
+                try checkObject(crop, kind: "imageCrop")
+            }
         }
         if kind == "richText", let child = fields["value"] { try checkObject(child, kind: "richValue") }
         if kind == "richValue" {
@@ -173,6 +209,19 @@ struct NotebookDocument: FileDocument, Sendable {
             for run in fields["runs"] as? [Any] ?? [] { try checkObject(run, kind: "textSpan") }
         }
         if kind == "textSpan", let format = fields["format"] { try checkObject(format, kind: "textFormat") }
+    }
+
+    private static func validateRichText(_ value: RichTextContent) throws {
+        let length = value.text.utf16.count
+        let formats = [value.defaultFormat] + value.runs.map(\.format)
+        guard formats.allSatisfy({ $0.highlightHex.map(Self.validColor) ?? true }) else {
+            throw NotebookFailure.invalid("Invalid text highlight color.")
+        }
+        guard value.runs.count <= 100_000,
+              value.runs.allSatisfy({ $0.location >= 0 && $0.length > 0 && $0.location <= length && $0.length <= length - $0.location }),
+              formats.allSatisfy({ !$0.fontName.isEmpty && $0.fontSize.isFinite && (6...288).contains($0.fontSize) && Self.validColor($0.colorHex) && ($0.link == nil || Self.validLink($0.link ?? "")) }) else {
+            throw NotebookFailure.invalid("Invalid rich-text range, font or link.")
+        }
     }
 
     func validate() throws {
@@ -218,6 +267,63 @@ struct NotebookDocument: FileDocument, Sendable {
                               return indices.count == 2 && key == "\(indices[0]):\(indices[1])" && rows.indices.contains(indices[0]) && rows[indices[0]].indices.contains(indices[1]) && Self.validColor(color)
                           }) else { throw NotebookFailure.invalid("Invalid table cell shading.") }
                 }
+                if let alignments = element.tableCellAlignments {
+                    guard case .table(let rows) = element.content,
+                          alignments.keys.allSatisfy({ key in
+                              let indices = key.split(separator: ":").compactMap { Int($0) }
+                              return indices.count == 2 && key == "\(indices[0]):\(indices[1])" && rows.indices.contains(indices[0]) && rows[indices[0]].indices.contains(indices[1])
+                          }) else { throw NotebookFailure.invalid("Invalid table cell alignment.") }
+                }
+                if let richCells = element.tableCellRichText {
+                    guard case .table(let rows) = element.content else {
+                        throw NotebookFailure.invalid("Table rich text is only valid on tables.")
+                    }
+                    for (key, value) in richCells {
+                        let indices = key.split(separator: ":").compactMap { Int($0) }
+                        guard indices.count == 2 && key == "\(indices[0]):\(indices[1])" &&
+                              rows.indices.contains(indices[0]) && rows[indices[0]].indices.contains(indices[1]) &&
+                              value.text == rows[indices[0]][indices[1]] else {
+                            throw NotebookFailure.invalid("Invalid table cell rich text.")
+                        }
+                        try Self.validateRichText(value)
+                    }
+                }
+                if let style = element.tableStyle {
+                    guard case .table = element.content,
+                          [style.borderColorHex, style.headerColorHex, style.bandColorHex].allSatisfy(Self.validColor),
+                          style.borderWidth.isFinite, (0...6).contains(style.borderWidth) else {
+                        throw NotebookFailure.invalid("Invalid table style.")
+                    }
+                }
+                if let merges = element.tableMergedRegions {
+                    guard case .table(let rows) = element.content, let colCount = rows.first?.count else {
+                        throw NotebookFailure.invalid("Merged regions are only valid on tables.")
+                    }
+                    for (index, region) in merges.enumerated() {
+                        guard region.row >= 0, region.column >= 0,
+                              region.rowSpan >= 1, region.colSpan >= 1,
+                              region.rowSpan > 1 || region.colSpan > 1,
+                              region.row + region.rowSpan <= rows.count,
+                              region.column + region.colSpan <= colCount else {
+                            throw NotebookFailure.invalid("Invalid merged table cell region.")
+                        }
+                        for otherIndex in (index + 1)..<merges.count {
+                            if region.intersects(merges[otherIndex]) {
+                                throw NotebookFailure.invalid("Overlapping merged table cell regions.")
+                            }
+                        }
+                    }
+                }
+                if let crop = element.imageCrop {
+                    guard case .image = element.content, crop.isValid else {
+                        throw NotebookFailure.invalid("Invalid image crop.")
+                    }
+                }
+                if let rotation = element.imageRotation {
+                    guard case .image = element.content, [0, 90, 180, 270].contains(rotation) else {
+                        throw NotebookFailure.invalid("Invalid image rotation.")
+                    }
+                }
                 let f = element.frame
                 if let height = element.minimumHeight, !height.isFinite || height < 0 || height > 1_000_000 {
                     throw NotebookFailure.invalid("Invalid minimum box height.")
@@ -234,16 +340,7 @@ struct NotebookDocument: FileDocument, Sendable {
                 switch element.content {
                 case .text: break
                 case .richText(let value):
-                    let length = value.text.utf16.count
-                    let formats = [value.defaultFormat] + value.runs.map(\.format)
-                    guard formats.allSatisfy({ $0.highlightHex.map(Self.validColor) ?? true }) else {
-                        throw NotebookFailure.invalid("Invalid text highlight color.")
-                    }
-                    guard value.runs.count <= 100_000,
-                          value.runs.allSatisfy({ $0.location >= 0 && $0.length > 0 && $0.location <= length && $0.length <= length - $0.location }),
-                          formats.allSatisfy({ !$0.fontName.isEmpty && $0.fontSize.isFinite && (6...288).contains($0.fontSize) && Self.validColor($0.colorHex) && ($0.link == nil || ["http", "https", "mailto"].contains(URL(string: $0.link ?? "")?.scheme?.lowercased() ?? "")) }) else {
-                        throw NotebookFailure.invalid("Invalid rich-text range, font or link.")
-                    }
+                    try Self.validateRichText(value)
                 case .image(let name), .attachment(let name, _):
                     guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), name != ".", name != "..", media[name]?.isRegularFile == true else {
                         throw NotebookFailure.invalid("An attachment is missing or has an invalid name.")

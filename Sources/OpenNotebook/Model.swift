@@ -75,9 +75,31 @@ struct PageElement: Codable, Identifiable, Equatable, Sendable {
     // Schema 5: an ordered, non-nested sequence within a single movable box.
     // The container content is empty rich text; blocks carry the actual content.
     var flowBlocks: [PageElement]? = nil
+    // Schema 7: advanced table formatting/styles/merges and canvas object metadata.
+    var tableCellAlignments: [String: CellTextAlignment]? = nil
+    var tableCellRichText: [String: RichTextContent]? = nil
+    var tableStyle: TableStyle? = nil
+    var tableMergedRegions: [TableMergedRegion]? = nil
+    var groupID: UUID? = nil
+    var imageCrop: ImageCrop? = nil
+    var imageRotation: Int? = nil
+    var isCollapsed: Bool? = nil
 
     var isText: Bool {
         switch content { case .text, .richText, .table: return true; default: return false }
+    }
+
+    var usesSchema7Features: Bool {
+        if tableCellAlignments != nil || tableCellRichText != nil || tableStyle != nil ||
+            tableMergedRegions != nil || groupID != nil || imageCrop != nil ||
+            imageRotation != nil || isCollapsed != nil {
+            return true
+        }
+        if case .richText(let value) = content {
+            let links = ([value.defaultFormat.link] + value.runs.map(\.format.link)).compactMap { $0 }
+            if links.contains(where: { $0.lowercased().hasPrefix("kiyobumi://") }) { return true }
+        }
+        return false
     }
 }
 

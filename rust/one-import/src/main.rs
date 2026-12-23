@@ -147,6 +147,8 @@ impl onenote_parser::FileSystem for ConfinedFs<'_> {
 struct Converter {
     output: PathBuf,
     sections: Vec<Value>,
+    section_groups: Vec<Value>,
+    schema_version: u32,
     warnings: Vec<String>,
     page_count: usize,
     element_count: usize,
@@ -245,6 +247,7 @@ impl Converter {
         )?;
         Ok(64.0)
     }
+    #[allow(dead_code)]
     fn rich(&mut self, text: &RichText) -> String {
         if !text.embedded_objects().is_empty() || !text.math_inline_objects().is_empty() {
             self.warn(
@@ -323,11 +326,15 @@ impl Converter {
         }
         output
     }
-    fn styled(&mut self, text: &RichText, list: bool) -> Value {
+    fn bump_schema(&mut self, version: u32) {
+        if version > self.schema_version {
+            self.schema_version = version;
+        }
+    }
+    fn styled(&mut self, text: &RichText, list_prefix: Option<&str>) -> Value {
         if !text.math_inline_objects().is_empty() {
             self.warn("Inline equations are not converted.");
         }
-        self.warn("Font family, size, bold, italic, underline and text color are retained. Paragraph spacing, alignment, highlight, strikeout and superscript/subscript are approximated or omitted.");
         let base = text.paragraph_style();
         let mut output = String::new();
         for tag in text.note_tags().iter().rev() {
@@ -345,13 +352,18 @@ impl Converter {
                 output.push_str(&format!("[{}] ", definition.label()));
             }
         }
-        if list && !output.starts_with('☐') && !output.starts_with('☑') {
-            output.insert_str(0, "• ");
-            self.warn("Numbered list labels are normalized to bullets.");
+        if let Some(prefix) = list_prefix {
+            if !output.starts_with('☐') && !output.starts_with('☑') {
+                output.insert_str(0, prefix);
+            }
         }
         let mut runs = Vec::new();
+        let base_format = font_format(base, base);
+        if base_format.get("highlightHex").is_some() {
+            self.bump_schema(4);
+        }
         if !output.is_empty() {
-            runs.push(json!({"location":0,"length":output.encode_utf16().count(),"format":font_format(base, base)}));
+            runs.push(json!({"location":0,"length":output.encode_utf16().count(),"format":base_format.clone()}));
         }
         let utf16: Vec<u16> = text.text().encode_utf16().collect();
         let links = text.hyperlinks();
@@ -374,6 +386,9 @@ impl Converter {
                 let value = String::from_utf16_lossy(&utf16[start..end]);
                 let location = output.encode_utf16().count();
                 let mut format = font_format(style, base);
+                if format.get("highlightHex").is_some() {
+                    self.bump_schema(4);
+                }
                 if let Some(link) = links
                     .iter()
                     .find(|l| l.start() as usize <= start && l.end() as usize >= end)
@@ -391,7 +406,7 @@ impl Converter {
             }
             start = end;
         }
-        json!({"text":output,"runs":runs,"defaultFormat":font_format(base, base)})
+        json!({"text":output,"runs":runs,"defaultFormat":base_format})
     }
 
     fn ink(
@@ -484,17 +499,20 @@ impl Converter {
         if depth > 64 {
             return Err(fail("Outline nesting exceeds 64 levels.").into());
         }
+        let mut list_counter: usize = 0;
         for item in items {
             match item {
                 OutlineItem::Group(g) => {
+                    list_counter = 0;
                     self.outline_items(g.outlines(), elements, x, y, width, depth + 1)?
                 }
                 OutlineItem::Element(e) => {
                     let indent = (e.child_level() as f64).min(20.0) * 18.0;
+                    let list_prefix_owned = compute_list_prefix(e.list_contents(), &mut list_counter);
                     for content in e.contents() {
                         match content {
                             Content::RichText(r) => {
-                                let value = self.styled(r, !e.list_contents().is_empty());
+                                let value = self.styled(r, list_prefix_owned.as_deref());
                                 let w = (width - indent).max(80.0);
                                 let font_size = value["runs"]
                                     .as_array()
@@ -555,25 +573,37 @@ impl Converter {
         }
         Ok(())
     }
-    fn cell_text(&mut self, element: &OutlineElement, depth: usize) -> Result<String> {
+    fn cell_rich_segments(
+        &mut self,
+        element: &OutlineElement,
+        depth: usize,
+        segments: &mut Vec<Value>,
+        alignment: &mut Option<&'static str>,
+    ) -> Result<()> {
         if depth > 64 {
             return Err(fail("Table nesting exceeds 64 levels.").into());
         }
-        let mut text = Vec::new();
+        let mut dummy_counter = 0usize;
+        let list_prefix = compute_list_prefix(element.list_contents(), &mut dummy_counter);
         for content in element.contents() {
             match content {
-                Content::RichText(r) => text.push(self.rich(r)),
+                Content::RichText(r) => {
+                    if alignment.is_none() {
+                        *alignment = paragraph_alignment_str(r.paragraph_alignment());
+                    }
+                    segments.push(self.styled(r, list_prefix.as_deref()));
+                }
                 _ => self.warn("Non-text objects inside table cells were not converted."),
             }
         }
         for item in element.children() {
             if let OutlineItem::Element(child) = item {
-                text.push(self.cell_text(child, depth + 1)?);
+                self.cell_rich_segments(child, depth + 1, segments, alignment)?;
             } else {
                 self.warn("Grouped objects in a table cell were not converted.");
             }
         }
-        Ok(text.join("\n"))
+        Ok(())
     }
     fn table(
         &mut self,
@@ -591,14 +621,37 @@ impl Converter {
             return Err(fail("A table exceeds the 20,000-cell limit.").into());
         }
         let mut rows = Vec::new();
-        for row in table.contents() {
+        let mut cell_colors = serde_json::Map::new();
+        let mut cell_alignments = serde_json::Map::new();
+        let mut cell_rich_text = serde_json::Map::new();
+        for (r_idx, row) in table.contents().iter().enumerate() {
             let mut cells = Vec::new();
-            for cell in row.contents() {
-                let mut blocks = Vec::new();
-                for e in cell.contents() {
-                    blocks.push(self.cell_text(e, depth + 1)?);
+            for (c_idx, cell) in row.contents().iter().enumerate() {
+                if let Some(bg) = cell.background_color() {
+                    cell_colors.insert(
+                        format!("{r_idx}:{c_idx}"),
+                        json!(format!("#{:02X}{:02X}{:02X}", bg.r(), bg.g(), bg.b())),
+                    );
                 }
-                cells.push(blocks.join("\n"));
+                let mut segments = Vec::new();
+                let mut alignment: Option<&'static str> = None;
+                for e in cell.contents() {
+                    self.cell_rich_segments(e, depth + 1, &mut segments, &mut alignment)?;
+                }
+                if let Some(merged) = merge_rich_segments(&segments) {
+                    let plain = merged["text"].as_str().unwrap_or("").to_string();
+                    if has_non_default_formatting(&merged) {
+                        cell_rich_text.insert(format!("{r_idx}:{c_idx}"), merged);
+                    }
+                    cells.push(plain);
+                } else {
+                    cells.push(String::new());
+                }
+                if let Some(align) = alignment {
+                    if align != "left" {
+                        cell_alignments.insert(format!("{r_idx}:{c_idx}"), json!(align));
+                    }
+                }
             }
             rows.push(cells);
         }
@@ -612,7 +665,11 @@ impl Converter {
         if rows.is_empty() {
             rows.push(vec![String::new(); columns]);
         }
-        let w = width.max(columns as f64 * 120.0);
+        let col_widths = compute_table_column_widths(table.col_widths(), columns);
+        let w = col_widths
+            .as_ref()
+            .map(|ws| ws.iter().map(|v| v + 48.0).sum::<f64>() + 8.0)
+            .unwrap_or_else(|| width.max(columns as f64 * 120.0));
         let h = rows
             .iter()
             .map(|row| {
@@ -622,11 +679,55 @@ impl Converter {
                     + 12.0
             })
             .sum::<f64>();
-        self.element(elements, x, y, w, h, json!({"type":"table","rows":rows}))?;
-        self.warn("Tables retain text cells; column widths, cell colors and advanced formatting are normalized.");
+        let mut obj = json!({
+            "id": id(),
+            "frame": {
+                "x": x.max(0.0),
+                "y": y.max(0.0),
+                "width": w.clamp(24.0, 100_000.0),
+                "height": h.clamp(24.0, 100_000.0)
+            },
+            "content": {"type":"table","rows":rows}
+        });
+        if let Some(ws) = col_widths {
+            obj["tableColumnWidths"] = json!(ws);
+            self.bump_schema(4);
+        }
+        if !cell_colors.is_empty() {
+            obj["tableCellColors"] = Value::Object(cell_colors);
+            self.bump_schema(6);
+        }
+        if !cell_alignments.is_empty() {
+            obj["tableCellAlignments"] = Value::Object(cell_alignments);
+            self.bump_schema(7);
+        }
+        if !cell_rich_text.is_empty() {
+            obj["tableCellRichText"] = Value::Object(cell_rich_text);
+            self.bump_schema(7);
+        }
+        if !table.borders_visible() {
+            obj["tableStyle"] = json!({
+                "preset": "plain",
+                "borderColorHex": "#D1D5DB",
+                "borderWidth": 1.0,
+                "showHorizontalBorders": false,
+                "showVerticalBorders": false,
+                "showOuterBorder": false,
+                "headerRow": false,
+                "headerColorHex": "#E5ECF6",
+                "bandedRows": false,
+                "bandColorHex": "#F7F9FC"
+            });
+            self.bump_schema(7);
+        }
+        self.element_count += 1;
+        if self.element_count > 200_000 {
+            return Err(fail("Too many page elements.").into());
+        }
+        elements.push(obj);
         Ok(h + 12.0)
     }
-    fn section(&mut self, section: &Section, prefix: &str) -> Result<()> {
+    fn section(&mut self, section: &Section, prefix: &str) -> Result<String> {
         for warning in section.report().warnings() {
             self.warn(format!(
                 "{}: {}",
@@ -700,30 +801,127 @@ impl Converter {
             .color()
             .map(|c| format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()))
             .unwrap_or("#3B82F6".into());
-        self.sections.push(json!({"id":id(),"name":format!("{prefix}{}",section.display_name()),"colorHex":color,"pageIDs":page_ids}));
-        Ok(())
+        let section_id = id();
+        self.sections.push(json!({"id":section_id,"name":format!("{prefix}{}",section.display_name()),"colorHex":color,"pageIDs":page_ids}));
+        Ok(section_id)
     }
-    fn entries(&mut self, entries: &[SectionEntry], prefix: &str, depth: usize) -> Result<()> {
+    fn entries(&mut self, entries: &[SectionEntry], prefix: &str, depth: usize) -> Result<Vec<String>> {
         if depth > 32 {
             return Err(fail("Section group nesting exceeds 32 levels.").into());
         }
+        let mut created_ids = Vec::new();
         for entry in entries {
             match entry {
-                SectionEntry::Section(s) => self.section(s, prefix)?,
+                SectionEntry::Section(s) => {
+                    let sid = self.section(s, prefix)?;
+                    created_ids.push(sid);
+                }
                 SectionEntry::SectionGroup(g) => {
-                    self.warn(
-                        "Section groups are flattened into section names with their group path.",
-                    );
-                    self.entries(
-                        g.entries(),
-                        &format!("{prefix}{} / ", g.display_name()),
-                        depth + 1,
-                    )?;
+                    let child_prefix = format!("{prefix}{} / ", g.display_name());
+                    let group_members = self.entries(g.entries(), &child_prefix, depth + 1)?;
+                    if !group_members.is_empty() && depth == 0 {
+                        self.section_groups.push(json!({
+                            "id": id(),
+                            "name": g.display_name(),
+                            "sectionIDs": group_members,
+                            "isCollapsed": false
+                        }));
+                    }
+                    created_ids.extend(group_members);
                 }
             }
         }
-        Ok(())
+        Ok(created_ids)
     }
+}
+fn paragraph_alignment_str(alignment: onenote_parser::property::rich_text::ParagraphAlignment) -> Option<&'static str> {
+    use onenote_parser::property::rich_text::ParagraphAlignment;
+    match alignment {
+        ParagraphAlignment::Left => Some("left"),
+        ParagraphAlignment::Center => Some("center"),
+        ParagraphAlignment::Right => Some("right"),
+        ParagraphAlignment::Unknown => None,
+    }
+}
+fn compute_list_prefix(lists: &[List], counter: &mut usize) -> Option<String> {
+    let Some(first) = lists.first() else {
+        *counter = 0;
+        return None;
+    };
+    if let Some(restart) = first.list_restart() {
+        *counter = restart.max(1) as usize;
+    }
+    let format_str: String = first.list_format().iter().collect();
+    let is_numbered = format_str.contains('\x00') || format_str.contains('.') || format_str.contains(')');
+    if is_numbered && !format_str.contains('•') && !format_str.contains('◦') && !format_str.contains('▪') {
+        if *counter == 0 {
+            *counter = 1;
+        }
+        let prefix = format!("{}. ", *counter);
+        *counter += 1;
+        Some(prefix)
+    } else {
+        *counter = 0;
+        Some("• ".to_string())
+    }
+}
+fn compute_table_column_widths(raw_widths: &[f32], expected_cols: usize) -> Option<Vec<f64>> {
+    if raw_widths.len() != expected_cols || expected_cols == 0 {
+        return None;
+    }
+    let mut surplus = Vec::with_capacity(expected_cols);
+    for raw in raw_widths {
+        if !raw.is_finite() || *raw <= 0.0 {
+            return None;
+        }
+        let px = (*raw as f64) * 48.0;
+        surplus.push((px - 48.0).clamp(0.001, 1_000_000.0));
+    }
+    Some(surplus)
+}
+fn has_non_default_formatting(rich: &Value) -> bool {
+    let default_fmt = json!({
+        "fontName": "Helvetica",
+        "fontSize": 14.0,
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "colorHex": "#111111"
+    });
+    if rich.get("defaultFormat") != Some(&default_fmt) {
+        return true;
+    }
+    rich["runs"]
+        .as_array()
+        .is_some_and(|runs| runs.iter().any(|r| r.get("format") != Some(&default_fmt)))
+}
+fn merge_rich_segments(segments: &[Value]) -> Option<Value> {
+    if segments.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    let mut runs = Vec::new();
+    let base_format = segments[0]["defaultFormat"].clone();
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            let nl_loc = text.encode_utf16().count();
+            text.push('\n');
+            runs.push(json!({"location": nl_loc, "length": 1, "format": base_format.clone()}));
+        }
+        let offset = text.encode_utf16().count();
+        let seg_text = seg["text"].as_str().unwrap_or("");
+        text.push_str(seg_text);
+        if let Some(seg_runs) = seg["runs"].as_array() {
+            for run in seg_runs {
+                let loc = run["location"].as_u64().unwrap_or(0) as usize + offset;
+                let len = run["length"].as_u64().unwrap_or(0) as usize;
+                if len > 0 {
+                    runs.push(json!({"location": loc, "length": len, "format": run["format"].clone()}));
+                }
+            }
+        }
+    }
+    Some(json!({"text": text, "runs": runs, "defaultFormat": base_format}))
 }
 fn units(value: Option<f32>, fallback: f64) -> f64 {
     value
@@ -743,6 +941,7 @@ fn text_height(text: &str, width: f64) -> f64 {
         * 20.0
         + 16.0
 }
+#[allow(dead_code)]
 fn escape_markdown(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
@@ -762,9 +961,13 @@ fn font_format(style: &ParagraphStyling, base: &ParagraphStyling) -> Value {
         Some(ColorRef::Manual { r, g, b }) => format!("#{r:02X}{g:02X}{b:02X}"),
         _ => "#111111".into(),
     };
-    json!({"fontName":style.font().or(base.font()).filter(|s| !s.trim().is_empty()).unwrap_or("Helvetica"),
+    let mut obj = json!({"fontName":style.font().or(base.font()).filter(|s| !s.trim().is_empty()).unwrap_or("Helvetica"),
            "fontSize":(f64::from(style.font_size().or(base.font_size()).unwrap_or(28)) / 2.0).clamp(6.0,288.0),
-           "bold":style.bold(),"italic":style.italic(),"underline":style.underline(),"colorHex":color})
+           "bold":style.bold(),"italic":style.italic(),"underline":style.underline(),"colorHex":color});
+    if let Some(ColorRef::Manual { r, g, b }) = style.highlight().or(base.highlight()) {
+        obj["highlightHex"] = json!(format!("#{r:02X}{g:02X}{b:02X}"));
+    }
+    obj
 }
 
 fn safe_link(target: &str) -> bool {
@@ -842,6 +1045,8 @@ fn run(input: &Path, output: &Path) -> Result<()> {
     let mut c = Converter {
         output: output.into(),
         sections: Vec::new(),
+        section_groups: Vec::new(),
+        schema_version: 3,
         warnings: Vec::new(),
         page_count: 0,
         element_count: 0,
@@ -874,11 +1079,24 @@ fn run(input: &Path, output: &Path) -> Result<()> {
     }
     c.warn("Outline positions are retained where available; paragraph heights and nested layout are approximated. Review section and page counts after notebook/package import.");
     c.warn("This imports current pages, not revision history, recycle-bin items, password-protected sections or live synchronization. Keep your source files.");
-    let manifest = json!({"format":"org.opennotebook.notebook","schemaVersion":3,"id":id(),"name":input.file_stem().and_then(|s|s.to_str()).unwrap_or("Imported Notebook"),"sections":c.sections});
+    let manifest = json!({"format":"org.opennotebook.notebook","schemaVersion":c.schema_version,"id":id(),"name":input.file_stem().and_then(|s|s.to_str()).unwrap_or("Imported Notebook"),"sections":c.sections});
     fs::write(
         output.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
+    if !c.section_groups.is_empty() {
+        let org = json!({
+            "format": "org.kiyobumi.organization",
+            "version": 1,
+            "sectionGroups": c.section_groups,
+            "favoritePageIDs": [],
+            "sectionSortOrders": {}
+        });
+        fs::write(
+            output.join("kiyobumi-organization.json"),
+            serde_json::to_vec_pretty(&org)?,
+        )?;
+    }
     let report = json!({"sourceFile":input.file_name().and_then(|s|s.to_str()),"parser":"onenote_parser 2.0.0 (MPL-2.0)","pages":c.page_count,"sections":manifest["sections"].as_array().map(Vec::len),"elements":c.element_count,"attachments":c.media_count,"warnings":c.warnings});
     fs::write(
         output.join("import-report.json"),
@@ -925,6 +1143,29 @@ mod tests {
         assert!(safe_link("https://example.org"));
         assert!(!safe_link("file:///etc/passwd"));
         assert!(!safe_link("onenote:test"));
+    }
+    #[test]
+    fn table_column_widths_convert_to_surplus() {
+        let widths = compute_table_column_widths(&[2.0, 3.0, 0.5], 3).unwrap();
+        assert!((widths[0] - 48.0).abs() < 1e-6);
+        assert!((widths[1] - 96.0).abs() < 1e-6);
+        assert!((widths[2] - 0.001).abs() < 1e-6);
+        assert!(compute_table_column_widths(&[2.0], 2).is_none());
+        assert!(compute_table_column_widths(&[f32::NAN, 1.0], 2).is_none());
+    }
+    #[test]
+    fn merges_rich_cell_segments_with_utf16_offsets() {
+        let fmt_a = json!({"fontName":"Arial","fontSize":12.0,"bold":true,"italic":false,"underline":false,"colorHex":"#111111"});
+        let fmt_b = json!({"fontName":"Arial","fontSize":12.0,"bold":false,"italic":true,"underline":false,"colorHex":"#222222"});
+        let seg1 = json!({"text":"😀","runs":[{"location":0,"length":2,"format":fmt_a}],"defaultFormat":fmt_a});
+        let seg2 = json!({"text":"Hi","runs":[{"location":0,"length":2,"format":fmt_b}],"defaultFormat":fmt_b});
+        let merged = merge_rich_segments(&[seg1, seg2]).unwrap();
+        assert_eq!(merged["text"].as_str(), Some("😀\nHi"));
+        let runs = merged["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[2]["location"].as_u64(), Some(3));
+        assert_eq!(runs[2]["length"].as_u64(), Some(2));
+        assert!(has_non_default_formatting(&merged));
     }
     #[test]
     fn refuses_existing_output() {

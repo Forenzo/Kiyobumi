@@ -1,6 +1,34 @@
 # Changelog
 
-Development history leading up to the first public release, **0.7.10**. Earlier entries describe their state at the time.
+Development history for Kiyobumi. Earlier entries describe their state at the time.
+
+## 0.8.0 — reliability, performance, advanced tables, canvas tools and notebook organization
+
+### Phase 1 — Repairs and optimization
+- **Document printout insertion**: Repaired multi-format printout import for PDF, DOCX, DOC, ODT, RTF, TXT and Markdown. Added explicit `UTType` coverage, symlink resolution, magic-byte fallback (e.g. RTF-backed `.doc` files), UTF-16/encoding fallback for `.txt`, block + inline Markdown rendering (headings, code blocks, quotes, checklists, rules), oversized `NSTextAttachment` scaling, extreme paragraph indent clamping, explicit form-feed (`\u{0C}`) pagination, single-page vector PDF extraction with `PDFDocument` fallback, and forced Aqua light-paper rendering so Dark Mode never yields invisible white-on-white pages (both in printouts and PDF export).
+- **Image preview caching & async insertion**: Replaced synchronous main-thread `NSImage(data:)` decoding in `ElementView` with a memory-bounded `MediaPreviewCache` (`NSCache`, 128 MB pixel budget) using `CGImageSource` EXIF-aware metadata probing and off-main-thread downsampled previews for raster images plus crisp `CGPDFDocument` preview rendering for vector PDF sheets. Original image bytes and vector PDF data remain untouched in `media/`. Image insertion now reads, probes and pre-warms previews off the main thread.
+- **Native text editor undo & lifetime**: Hardened `UndoSafeTextView.detachTextUndo()` (detachment flag returning `nil` `undoManager`, resigning first responder, discarding marked text, closing open undo groupings, clearing target actions, disabling future registration, cancelling pending delayed performs), replaced strong `CanvasTextView` captures in `RichTextEditor.updateNSView`, and drained AppKit's CoreAnimation transaction and display cycle in `TextUndoTests` while keeping `NSWindow` and `UndoManager` alive to verify full editor deallocation.
+- **Large-notebook responsiveness**: Cached TextKit layout measurements in `RichTextEditor.Coordinator`, added bounded cell-height measurement caching in `ElementLayout`, cached parsed `PageHeaderMetadata`, moved `PageWordCount` extraction/tokenization and notebook-wide search off the main thread with debouncing, and avoided full AppKit view-tree walks during idle 2-second autosave ticks.
+
+### Phase 2 — Advanced table editing
+- Added contextual table operations for both standalone and embedded (FlowBox) tables: insert rows above/below, insert columns before/after, delete selected rows/columns, duplicate and reorder rows/columns, preserving column widths, cell shading, alignments, rich cell formatting and undo history.
+- Added multi-cell rectangular selection (`Shift+Click`, `Shift+Arrow` / `Shift+Option+Arrow`) with visual range highlights and rectangular TSV copy/paste (auto-expanding tables within schema limits).
+- Improved keyboard navigation with `Tab` (auto-inserting a new row at the final cell), `Shift+Tab`, and merged-cell-aware arrow navigation.
+- Added per-cell rich text formatting (integrated with the top `TextTools` toolbar), cell alignment (Left/Center/Right), configurable borders, table style presets (Classic Grid, Header Row, Striped Rows, Minimal Horizontal, Borderless), and merged cells — persisted in Schema 7 and rendered faithfully in PDF export/printing.
+
+### Phase 3 — Canvas and editing improvements
+- Added multiple-object selection (`Shift+Click` and blank-canvas marquee selection), multi-object dragging and deletion, object grouping/ungrouping, duplication, alignment (Left/Center/Right/Top/Middle/Bottom) and layer ordering (Front/Forward/Backward/Back).
+- Added non-destructive image cropping and 90° rotation (`ImageCropSheet` and Arrange menu) preserving original media files and printing accurately.
+- Added drag-and-drop file insertion (images, document printouts and attachments), direct clipboard image insertion, Format Painter, internal notebook hyperlinks (`kiyobumi://page/<uuid>`), in-page Find and Replace across text boxes, flow blocks and tables, and collapsible note containers.
+
+### Phase 4 — Notebook organization
+- Added collapsible section groups, section duplication, favorite pages with a sidebar filter, per-section page sorting (Manual, Title A–Z/Z–A, Recently Modified, Recently Created), recently deleted pages and sections (soft-delete trash with restore/permanent delete), copying/moving pages between notebooks (preserving media and subheaders with collision remapping), and local automatic notebook backups with per-page revision history under `~/Library/Application Support/Kiyobumi/Backups/`.
+
+### Remaining limitations
+- Cross-notebook page transfer requires the destination notebook to have no unsaved edits if currently open; live cross-window synchronization into an already-open destination `NSDocument` requires reopening or reloading it.
+- Binary legacy `.doc` files rely on AppKit's built-in `.docFormat` importer (plus RTF/HTML signature fallback); complex Word layouts such as multi-column floats are best exported to PDF before printout insertion.
+- Automatic local backups capture notebook JSON and subheaders (not duplicated large binary media blobs), so restoring a page revision relies on its media remaining in the notebook package.
+- Native interactive UI checks (Trackpad gestures, drag-and-drop from Finder, visual Dark Mode inspection) still require manual verification on a physical Mac in addition to macOS CI `xctest` execution.
 
 ## 0.7.10 — text undo crash repair
 

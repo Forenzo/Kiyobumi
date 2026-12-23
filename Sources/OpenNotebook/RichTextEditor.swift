@@ -22,7 +22,19 @@ enum RichTextCodec {
     }
 
     static func safeLink(_ url: URL) -> Bool {
-        ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "")
+        NotebookDocument.validLink(url.absoluteString)
+    }
+
+    static func openLink(_ url: URL) {
+        if url.scheme?.lowercased() == "kiyobumi",
+           url.host?.lowercased() == "page",
+           let id = UUID(uuidString: url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) {
+            NotificationCenter.default.post(name: .kiyobumiOpenPageLink, object: id)
+            return
+        }
+        if safeLink(url) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     static func style(_ attributes: [NSAttributedString.Key: Any]) -> TextFormat {
@@ -121,11 +133,18 @@ enum RichTextCodec {
     }
 }
 
+extension Notification.Name {
+    static let kiyobumiOpenPageLink = Notification.Name("KiyobumiOpenPageLink")
+}
+
 @MainActor
 final class TextTools: ObservableObject {
     @Published private(set) var format = TextFormat()
     @Published private(set) var hasText = false
+    @Published private(set) var formatPainterStyle: TextFormat? = nil
     private weak var activeView: CanvasTextView?
+    private var activeTableID: UUID?
+    private var tableApplyHandler: (((inout TextFormat) -> Void) -> Void)?
     var insertionAnchor: (UUID, Int)? {
         guard let view = activeView, view.editorMode, let id = view.elementID else { return nil }
         view.flushModel?()
@@ -134,9 +153,66 @@ final class TextTools: ObservableObject {
     weak var canvasView: NSView?
     private var monitor: Any?
 
+    var isFormatPainterActive: Bool { formatPainterStyle != nil }
+
+    func toggleFormatPainter() {
+        if formatPainterStyle != nil {
+            formatPainterStyle = nil
+        } else {
+            formatPainterStyle = format
+        }
+    }
+
+    func cancelFormatPainter() {
+        formatPainterStyle = nil
+    }
+
+    func selectTable(id: UUID, format next: TextFormat, apply: @escaping ((inout TextFormat) -> Void) -> Void) {
+        activeView = nil
+        activeTableID = id
+        tableApplyHandler = apply
+        if !hasText { hasText = true }
+        if format != next { format = next }
+        if let painted = formatPainterStyle {
+            formatPainterStyle = nil
+            apply { target in
+                target.fontName = painted.fontName
+                target.fontSize = painted.fontSize
+                target.bold = painted.bold
+                target.italic = painted.italic
+                target.underline = painted.underline
+                target.colorHex = painted.colorHex
+                target.highlightHex = painted.highlightHex
+            }
+            if format != painted { format = painted }
+        }
+    }
+
+    func deselectTable(id: UUID) {
+        guard activeTableID == id else { return }
+        activeTableID = nil
+        tableApplyHandler = nil
+        if activeView == nil && hasText { hasText = false }
+    }
+
     func select(_ view: CanvasTextView) {
         activeView = view
+        activeTableID = nil
+        tableApplyHandler = nil
         if !hasText { hasText = true }
+        if let painted = formatPainterStyle {
+            formatPainterStyle = nil
+            apply { target in
+                target.fontName = painted.fontName
+                target.fontSize = painted.fontSize
+                target.bold = painted.bold
+                target.italic = painted.italic
+                target.underline = painted.underline
+                target.colorHex = painted.colorHex
+                target.highlightHex = painted.highlightHex
+            }
+            return
+        }
         let range = view.selectedRange()
         let attributes = !(view.editorMode && range.length == 0) && range.location < view.attributedString().length
             ? view.attributedString().attributes(at: range.location, effectiveRange: nil) : view.typingAttributes
@@ -147,10 +223,17 @@ final class TextTools: ObservableObject {
     func deselect(_ view: CanvasTextView) {
         guard activeView === view else { return }
         activeView = nil
-        if hasText { hasText = false }
+        if activeTableID == nil && hasText { hasText = false }
     }
 
     func apply(_ change: (inout TextFormat) -> Void) {
+        if let tableHandler = tableApplyHandler {
+            var next = format
+            change(&next)
+            if format != next { format = next }
+            tableHandler(change)
+            return
+        }
         guard let view = activeView, let storage = view.textStorage else {
             // No box yet: choose the style used by the next box instead.
             var next = format
@@ -184,6 +267,29 @@ final class TextTools: ObservableObject {
         }
         view.flushModel?()
         if !wasEditing { view.endEditingAppearance() }
+        select(view)
+    }
+
+    func insertLink(_ urlString: String, title: String) {
+        guard NotebookDocument.validLink(urlString), let view = activeView else { return }
+        view.requestEditing?()
+        view.editorMode = true; view.isEditable = true; view.isSelectable = true
+        let range = view.selectedRange()
+        var linkFormat = RichTextCodec.style(view.typingAttributes)
+        linkFormat.link = urlString
+        linkFormat.underline = true
+        linkFormat.colorHex = "#1A56DB"
+        let attrs = RichTextCodec.attributes(linkFormat)
+        if range.length > 0, let storage = view.textStorage {
+            storage.beginEditing()
+            storage.addAttributes(attrs, range: range)
+            storage.endEditing()
+            view.didChangeText()
+        } else {
+            let inserted = NSAttributedString(string: title, attributes: attrs)
+            view.insertText(inserted, replacementRange: range)
+        }
+        view.flushModel?()
         select(view)
     }
 
@@ -227,6 +333,8 @@ final class TextTools: ObservableObject {
     func prepareInsertion() {
         // Keep the chosen style while disconnecting the previously selected box.
         activeView = nil
+        activeTableID = nil
+        tableApplyHandler = nil
         if hasText { hasText = false }
     }
 }
@@ -260,8 +368,6 @@ struct RichTextEditor: NSViewRepresentable {
     func makeNSView(context: Context) -> CanvasTextView {
         let container = NSTextContainer(containerSize: NSSize(width: max(1, width - 16), height: 1_000_000))
         container.lineFragmentPadding = 0
-        container.widthTracksTextView = false
-        container.heightTracksTextView = false
         container.widthTracksTextView = false
         container.heightTracksTextView = false
         let manager = NSLayoutManager(); manager.addTextContainer(container)
@@ -309,18 +415,32 @@ struct RichTextEditor: NSViewRepresentable {
         view.isSelectable = editing
         if !editing { view.endEditingAppearance() }
         if selected {
-            DispatchQueue.main.async { tools.select(view) }
+            DispatchQueue.main.async { [weak view] in
+                guard let view, !view.isUndoDetached else { return }
+                tools.select(view)
+            }
         } else {
-            DispatchQueue.main.async { tools.deselect(view) }
+            DispatchQueue.main.async { [weak view] in
+                guard let view else { return }
+                tools.deselect(view)
+            }
         }
         if beganEditing {
-            DispatchQueue.main.async { if view.editorMode { view.window?.makeFirstResponder(view) } }
+            DispatchQueue.main.async { [weak view] in
+                guard let view, !view.isUndoDetached, view.editorMode else { return }
+                view.window?.makeFirstResponder(view)
+            }
         }
-        let height = RichTextCodec.height(value, width: width)
-        if abs(height - context.coordinator.lastHeight) > 0.5 {
-            context.coordinator.lastHeight = height
-            DispatchQueue.main.async {
-                context.coordinator.publishHeight(view, value: value, width: width, height: height)
+        if context.coordinator.lastMeasuredValue != value || abs(context.coordinator.lastMeasuredWidth - width) > 0.5 {
+            let height = RichTextCodec.height(value, width: width)
+            context.coordinator.lastMeasuredValue = value
+            context.coordinator.lastMeasuredWidth = width
+            if abs(height - context.coordinator.lastHeight) > 0.5 {
+                context.coordinator.lastHeight = height
+                DispatchQueue.main.async { [weak view] in
+                    guard let view, !view.isUndoDetached else { return }
+                    context.coordinator.publishHeight(view, value: value, width: width, height: height)
+                }
             }
         }
     }
@@ -338,6 +458,8 @@ struct RichTextEditor: NSViewRepresentable {
         var parent: RichTextEditor
         var lastValue: RichTextContent?
         var lastHeight: Double = -1
+        var lastMeasuredValue: RichTextContent?
+        var lastMeasuredWidth: Double = -1
         private var committing = false
         init(_ parent: RichTextEditor) { self.parent = parent }
 
@@ -363,6 +485,8 @@ struct RichTextEditor: NSViewRepresentable {
                 view.typingAttributes = typing
             }
             let height = RichTextCodec.height(value, width: parent.width)
+            lastMeasuredValue = value
+            lastMeasuredWidth = parent.width
             if value != lastValue || abs(height - lastHeight) > 0.5 {
                 lastValue = value; lastHeight = height
                 parent.onChange(value, height)
@@ -385,7 +509,8 @@ struct RichTextEditor: NSViewRepresentable {
             if let view = notification.object as? CanvasTextView, parent.selected, view.editorMode { parent.tools.select(view) }
         }
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            if let url = link as? URL, RichTextCodec.safeLink(url) { NSWorkspace.shared.open(url) }
+            if let url = link as? URL, RichTextCodec.safeLink(url) { RichTextCodec.openLink(url) }
+            else if let str = link as? String, let url = URL(string: str), RichTextCodec.safeLink(url) { RichTextCodec.openLink(url) }
             return true
         }
     }
@@ -465,7 +590,7 @@ final class CanvasTextView: UndoSafeTextView {
                 let line = text.lineRange(for: NSRange(location: index, length: 0))
                 if rect.contains(local), index < text.length,
                    let url = textStorage?.attribute(.link, at: index, effectiveRange: nil) as? URL,
-                   RichTextCodec.safeLink(url) { NSWorkspace.shared.open(url); return }
+                   RichTextCodec.safeLink(url) { RichTextCodec.openLink(url); return }
                 if rect.insetBy(dx: -3, dy: -3).contains(local), index == line.location,
                    index < text.length, ["☐", "☑"].contains(text.substring(with: NSRange(location: index, length: 1))) {
                     let marker = text.substring(with: NSRange(location: index, length: 1)) == "☐" ? "☑" : "☐"

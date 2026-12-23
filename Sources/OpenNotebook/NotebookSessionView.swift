@@ -98,7 +98,7 @@ final class NotebookAutosave: ObservableObject {
         }
         renaming = true
         Self.renamesInProgress.insert(ObjectIdentifier(document))
-        flushEditors()
+        flushEditors(fullWalk: true)
         document.move(to: destination) { [weak self] error in
             DispatchQueue.main.async {
                 self?.renaming = false
@@ -124,7 +124,7 @@ final class NotebookAutosave: ObservableObject {
     }
 
     func saveNow() {
-        flushEditors()
+        flushEditors(fullWalk: true)
         chooseSaveLocation()
     }
 
@@ -132,7 +132,17 @@ final class NotebookAutosave: ObservableObject {
         if let url = nativeDocument?.fileURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
 
-    private func flushEditors() {
+    private func flushEditors(fullWalk: Bool = false) {
+        if !fullWalk {
+            var flushed = false
+            for controller in nativeDocument?.windowControllers ?? [] {
+                if let editor = controller.window?.firstResponder as? CanvasTextView, editor.editorMode {
+                    editor.flushModel?()
+                    flushed = true
+                }
+            }
+            if flushed || nativeDocument?.hasUnautosavedChanges == false { return }
+        }
         func walk(_ view: NSView) {
             if let editor = view as? CanvasTextView, editor.editorMode { editor.flushModel?() }
             for child in view.subviews { walk(child) }
@@ -164,7 +174,7 @@ final class NotebookAutosave: ObservableObject {
 
     func saveIfNeeded() {
         guard let document = nativeDocument, !saving, !renaming else { return }
-        flushEditors()
+        flushEditors(fullWalk: false)
         refreshStatus()
         // Untitled documents use the native first-save panel and close guard.
         // Never report them as saved or silently assign a hidden file location.

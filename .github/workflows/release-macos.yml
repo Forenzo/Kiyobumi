@@ -1,54 +1,71 @@
 name: Prebuilt macOS release
 on:
   push:
-    branches: [main]
-    paths: ['.github/workflows/release-macos.yml']
+    tags: ['v0.8.*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.8.0-beta.2)'
+        required: true
+        type: string
+      artifact_run_id:
+        description: 'Optional existing workflow run ID containing verified Kiyobumi-macos-* artifacts'
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: prebuilt-v0.7.10
+  group: prebuilt-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: true
 jobs:
   build:
+    if: ${{ inputs.artifact_run_id == '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: v0.7.10
+          ref: ${{ inputs.tag || github.ref_name }}
       - name: Build tagged source and run Rust tests
         run: ./scripts/build-macos.sh
-      - name: Record Swift test results
+      - name: Run Swift tests and record results
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          set +e
-          xcrun swift test --build-system native --scratch-path "$PWD/.build/kiyobumi-native" --sdk "$(xcrun --sdk macosx --show-sdk-path)" > "Kiyobumi-0.7.10-macos-$ARCH-tests.txt" 2>&1
-          result=$?
-          cat "Kiyobumi-0.7.10-macos-$ARCH-tests.txt"
-          echo "Swift test exit status: $result" >> "Kiyobumi-0.7.10-macos-$ARCH-tests.txt"
-          if [ "$result" -ne 0 ]; then
-            echo "::warning::Swift tests failed; see attached test report. The known detached-editor lifetime assertion is unresolved."
-          fi
-      - name: Verify bundle and package
+          set -o pipefail
+          report="Kiyobumi-${RELEASE_TAG#v}-macos-$ARCH-tests.txt"
+          xcrun swift test --build-system native --scratch-path "$PWD/.build/kiyobumi-native" --sdk "$(xcrun --sdk macosx --show-sdk-path)" 2>&1 | tee "$report"
+          echo "Swift test exit status: 0" >> "$report"
+      - name: Verify desktop import package
+        run: python3 scripts/test-import.py
+      - name: Verify SDK, bundle and package
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           app=dist/Kiyobumi.app
+          version="${RELEASE_TAG#v}"
+          expected_short_version="${version%%-*}"
           test "$(uname -m)" = "$ARCH"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.7.10
+          actual_short_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          test "$actual_short_version" = "$expected_short_version"
+          min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")"
+          test "$min_os" = "13.0"
+          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+          sdk_major="${sdk_version%%.*}"
+          echo "Linked macOS SDK version: $sdk_version (major $sdk_major)"
+          test "$sdk_major" -ge 26
+          cp "$app/Contents/Resources/BuildInfo.txt" "Kiyobumi-$version-macos-$ARCH-buildinfo.txt"
+          cat "Kiyobumi-$version-macos-$ARCH-buildinfo.txt"
           codesign --verify --deep --strict --verbose=2 "$app"
           for binary in "$app/Contents/MacOS/Kiyobumi" "$app/Contents/Resources/one-import"; do
             lipo "$binary" -verify_arch "$ARCH"
@@ -58,27 +75,92 @@ jobs:
               exit 1
             fi
           done
-          ditto -c -k --sequesterRsrc --keepParent "$app" "Kiyobumi-0.7.10-macos-$ARCH.zip"
-          shasum -a 256 "Kiyobumi-0.7.10-macos-$ARCH.zip" > "Kiyobumi-0.7.10-macos-$ARCH.zip.sha256"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "Kiyobumi-$version-macos-$ARCH.zip"
+          shasum -a 256 "Kiyobumi-$version-macos-$ARCH.zip" > "Kiyobumi-$version-macos-$ARCH.zip.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: Kiyobumi-0.7.10-macos-${{ matrix.arch }}
-          path: Kiyobumi-0.7.10-macos-*
+          name: Kiyobumi-macos-${{ matrix.arch }}
+          path: Kiyobumi-*-macos-*
           if-no-files-found: error
   publish:
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.artifact_run_id != '')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.artifact_run_id == '' }}
         with:
-          pattern: Kiyobumi-0.7.10-macos-*
+          pattern: Kiyobumi-macos-*
           merge-multiple: true
           path: packages
-      - name: Attach verified packages to existing release
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.artifact_run_id != '' }}
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run_id }}
+          pattern: Kiyobumi-macos-*
+          merge-multiple: true
+          path: packages
+      - name: Publish packages to GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v0.7.10 --repo "$GITHUB_REPOSITORY"
-          gh release upload v0.7.10 packages/* --repo "$GITHUB_REPOSITORY" --clobber
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          title="Kiyobumi $version"
+          if [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]]; then
+            title="Kiyobumi ${BASH_REMATCH[1]} — Beta ${BASH_REMATCH[2]}"
+          fi
+          prerelease_flag=""
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          cat > release-notes.md <<EOF
+          Pre-release build of **${title}** from \`work/0.8.0-editing-performance\`.
+
+          > **Important:** Back up your notebooks before testing new 0.8.0 schema features (schema version 7). You can test this beta alongside your stable \`0.7.10\` installation (for example, rename the app bundle to \`Kiyobumi Beta.app\` in \`/Applications\`).
+
+          ### Interface Restoration (macOS 26 SDK)
+          - Built on \`macos-26\` (Apple Silicon, \`arm64\`) instead of \`macos-15\` (SDK 15.5, Swift 6.1.2). Intel (\`x86_64\`) prebuilt releases are temporarily paused while investigating slow/stalled \`macos-26-intel\` test runs.
+          - Restores full-height sidebars extending into the title bar, rounded sidebar toggle, capsule-shaped live word counter, rounded color well, soft toolbar group borders, and \`toolbar(removing: .title)\` (which requires Swift 6.2+).
+          - Restores the clean October left sidebar (sections directly beneath **Search this notebook** and native rounded **+ Section** capsule button), moving Favorites, Section Groups, Sort Pages, Backups, and Recently Deleted into a subtle trailing **⋯** menu and context menus.
+          - Restores the single-line **New page** and **Subpage** footer in the page sidebar without wrapping.
+          - Restores the October editing toolbar order (**Tools**, **Font**, **Insert | Paper**, **Undo/Redo/Trash**, **Print**, **Zoom**) with compact spacing and a trailing **⋯** tools menu (Format Painter, Find & Replace \`⌘F\`, Arrange, and Import OneNote) so controls no longer clip behind **Save**.
+          - Retains \`MACOSX_DEPLOYMENT_TARGET=13.0\` for macOS 13+ compatibility.
+
+          ### Highlights in 0.8.0
+          - **Phase 1 — Repairs & optimization:** Hardened undo teardown/lifetime tests, repaired printout insertion (PDF, DOCX, DOC, ODT, RTF, TXT, Markdown), added async media preview caching while preserving original image quality and vector PDFs, and improved large-notebook responsiveness.
+          - **Phase 2 — Advanced table editing:** Insert/delete/duplicate/reorder rows and columns, multi-cell selection, rectangular TSV copy/paste, keyboard navigation, rich text formatting, cell alignment, merged cells, configurable borders, and table styles.
+          - **Phase 3 — Canvas & editing:** Multi-object selection, grouping, duplication, alignment, layer ordering, image crop/rotation, drag-and-drop file insertion, direct clipboard image insertion, format painter, internal \`kiyobumi://page/<uuid>\` links, find & replace, and collapsible note content.
+          - **Phase 4 — Notebook organization:** Section groups, cross-notebook page move/copy, section duplication, recently deleted pages/sections, favorite pages, page sorting, and local automatic backups/page history.
+          - **OneNote importer:** Preserves highlights, rich tables, column widths, shading, borders, and section groups.
+
+          ### Signing & Installation
+          - These builds are **ad-hoc signed** and are **not Apple notarized**. On first launch, macOS Gatekeeper may ask you to allow the app in **System Settings → Privacy & Security** (or right-click → Open).
+          - Verify downloads using the attached \`.sha256\` checksum files.
+          - Compiler, SDK, and \`vtool -show-build\` metadata are attached in the \`-buildinfo.txt\` files alongside the full \`-tests.txt\` XCTest reports.
+
+          ### Known Limitations & Remaining Checks
+          - **Intel (\`x86_64\`) build paused:** This pre-release ships Apple Silicon (\`arm64\`) only for now.
+          - Manual visual verification on macOS (trackpad gestures, drag-and-drop, Dark Mode, Classic/Cinema/Deco/Jazz themes, window resizing, and sidebar collapse/reopen) is still recommended before merging into \`main\`.
+          - Cross-notebook page transfer does not automatically sync into an already-open dirty destination window.
+          - Legacy binary \`.doc\` printout conversion still depends on AppKit's importer.
+          - Local automatic backups omit large binary media blobs.
+
+          **Full Changelog**: https://github.com/Forenzo/Kiyobumi/compare/v0.7.10...${RELEASE_TAG}
+          EOF
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file release-notes.md $prerelease_flag
+            gh release upload "$RELEASE_TAG" packages/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" packages/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$title" \
+              --notes-file release-notes.md \
+              $prerelease_flag
+          fi

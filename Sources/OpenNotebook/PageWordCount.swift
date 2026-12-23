@@ -39,17 +39,42 @@ struct PageWordCountView: View {
     let subtitle: String
     @KiyobumiState private var words = 0
 
+    private struct Trigger: Equatable {
+        let pageID: UUID?
+        let modifiedAt: Date?
+        let title: String
+        let elementCount: Int
+        let subtitle: String
+    }
+
+    private var trigger: Trigger {
+        Trigger(
+            pageID: page?.id,
+            modifiedAt: page?.modifiedAt,
+            title: page?.title ?? "",
+            elementCount: page?.elements.count ?? 0,
+            subtitle: subtitle
+        )
+    }
+
     var body: some View {
-        let text = PageWordCount.text(page: page, subtitle: subtitle)
         Text(words == 1 ? "1 word" : "\(words) words")
             .font(.callout).monospacedDigit().foregroundStyle(.secondary)
             .accessibilityLabel("Current page: \(words) words")
             .help("Words in the page title, subtitle, text boxes and table cells. Images, printouts, handwriting and attachments are not counted.")
-            .task(id: text) {
+            .task(id: trigger) {
+                let pageSnapshot = page
+                let subtitleSnapshot = subtitle
                 // Coalesce keystrokes; no counter is written into the notebook.
                 do { try await Task.sleep(nanoseconds: 150_000_000) }
                 catch { return }
-                words = PageWordCount.count(text)
+                let computed = await Task.detached(priority: .utility) {
+                    let text = PageWordCount.text(page: pageSnapshot, subtitle: subtitleSnapshot)
+                    return PageWordCount.count(text)
+                }.value
+                if !Task.isCancelled {
+                    words = computed
+                }
             }
     }
 }
