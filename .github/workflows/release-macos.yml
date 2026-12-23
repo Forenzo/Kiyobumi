@@ -99,8 +99,8 @@ jobs:
           set -euo pipefail
           version="${RELEASE_TAG#v}"
           title="Kiyobumi $version"
-          if [[ "$version" == "0.8.0-beta.1" ]]; then
-            title="Kiyobumi 0.8.0 — Beta 1"
+          if [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-beta\.([0-9]+)$ ]]; then
+            title="Kiyobumi ${BASH_REMATCH[1]} — Beta ${BASH_REMATCH[2]}"
           fi
           prerelease_flag=""
           if [[ "$RELEASE_TAG" == *-* ]]; then
