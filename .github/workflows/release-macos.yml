@@ -21,8 +21,6 @@ jobs:
         include:
           - runner: macos-26
             arch: arm64
-          - runner: macos-26-intel
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -112,7 +110,7 @@ jobs:
           > **Important:** Back up your notebooks before testing new 0.8.0 schema features (schema version 7). You can test this beta alongside your stable \`0.7.10\` installation (for example, rename the app bundle to \`Kiyobumi Beta.app\` in \`/Applications\`).
 
           ### Interface Restoration (macOS 26 SDK)
-          - Built on \`macos-26\` (Apple Silicon, \`arm64\`) and \`macos-26-intel\` (Intel, \`x86_64\`) instead of \`macos-15\` / \`macos-15-intel\` (SDK 15.5, Swift 6.1.2).
+          - Built on \`macos-26\` (Apple Silicon, \`arm64\`) instead of \`macos-15\` (SDK 15.5, Swift 6.1.2). Intel (\`x86_64\`) prebuilt releases are temporarily paused while investigating slow/stalled \`macos-26-intel\` test runs.
           - Restores full-height sidebars extending into the title bar, rounded sidebar toggle, capsule-shaped live word counter, rounded color well, soft toolbar group borders, and \`toolbar(removing: .title)\` (which requires Swift 6.2+).
           - Restores the clean October left sidebar (sections directly beneath **Search this notebook** and native rounded **+ Section** capsule button), moving Favorites, Section Groups, Sort Pages, Backups, and Recently Deleted into a subtle trailing **⋯** menu and context menus.
           - Restores the single-line **New page** and **Subpage** footer in the page sidebar without wrapping.
@@ -132,6 +130,7 @@ jobs:
           - Compiler, SDK, and \`vtool -show-build\` metadata are attached in the \`-buildinfo.txt\` files alongside the full \`-tests.txt\` XCTest reports.
 
           ### Known Limitations & Remaining Checks
+          - **Intel (\`x86_64\`) build paused:** This pre-release ships Apple Silicon (\`arm64\`) only for now.
           - Manual visual verification on macOS (trackpad gestures, drag-and-drop, Dark Mode, Classic/Cinema/Deco/Jazz themes, window resizing, and sidebar collapse/reopen) is still recommended before merging into \`main\`.
           - Cross-notebook page transfer does not automatically sync into an already-open dirty destination window.
           - Legacy binary \`.doc\` printout conversion still depends on AppKit's importer.
